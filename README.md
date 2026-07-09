@@ -19,7 +19,7 @@
 - **伪轮询**：监视文档变化，分时机分区域介入，不打断写作心流
 - **自动重载**：改 `code.js` 后 `reload.ps1` 一键同步 + 重开 + 插件自启动
 
-核心设计：**1 个元工具包 41 个命令**，上下文只占 1 个 MCP 工具位。
+核心设计：**1 个元工具包 58 个命令**，上下文只占 1 个 MCP 工具位。
 
 ## 架构
 
@@ -28,7 +28,7 @@
 │  OnlyOffice │  :8765         │          │  :8766     │            │            │          │
 │  插件       │ ◄────────────► │ bridge.py│ ◄────────► │ mcp_server │ ◄────────► │ opencode │
 │ (code.js)   │  +hello 带     │ +watcher │            │  (1 元工具) │            │   AI     │
-│ background  │  docName       │ +rules.py│            │  41 命令    │            │          │
+│  background  │  docName       │  +rules.py│            │  58 命令    │            │          │
 └─────────────┘                └──────────┘            └────────────┘            └──────────┘
                                       │
                                       ├─ get_context / ack_events（本地处理，不转发）
@@ -40,7 +40,7 @@
 | OnlyOffice 插件 | `scripts/code.js` `config.json` `index.html` | background 类型自动启动，WS 连桥，callCommand 调 sdkjs API |
 | Python 桥 | `bridge.py` | WS server(:8765) 接插件 + HTTP server(:8766) 接 AI + watcher 监视文档 |
 | 规则引擎 | `rules.py` `rules_config.json` | 事件队列 + 触发评估 + 伪轮询状态管理（独立可测） |
-| MCP 适配层 | `mcp_server.py` | stdio MCP server，1 个元工具 `onlyoc_call` 包 41 命令 |
+| MCP 适配层 | `mcp_server.py` | stdio MCP server，1 个元工具 `onlyoc_call` 包 58 命令 |
 | 开发工具 | `sync.ps1` `reload.ps1` | 同步插件到 OnlyOffice 加载目录 / 一键重载 |
 | Toast 通知 | `toast.ps1` | Win10 toast API，文档变化时弹通知 |
 | Shell 包装 | `oc.ps1` | `oc <工具名> <参数JSON>` 命令行调用 |
@@ -118,18 +118,18 @@ python bridge.py
 [bridge] waiting for plugins... (multi-doc mode)
 ```
 
-> 桥不用手动启动 --配好 MCP server 后，`mcp_server.py` 会自动拉起 bridge。
+> 桥不用手动启动 --配好 MCP server 后，`mcp_server.py` 会自动拉起 bridge（`CREATE_NEW_PROCESS_GROUP + CREATE_NO_WINDOW`，输出写入 `bridge.log`，启动 5s 超时后 stderr 提示 `check bridge.log`）。单独 `python bridge.py` 时输出到 console；排错以 `bridge.log` 为准。
 
 ### 步骤 5：打开 OnlyOffice 文档
 
-打开任意 Word / Excel / PPT / PDF 文档，onlyoc 插件会**自动启动**（config.json 设了 `type: "background"`），桥打印：
+打开任意 Word / Excel / PPT / PDF 文档，onlyoc 插件会**自动启动**（`config.json` 设了 `type: "background"`），桥打印：
 
 ```
 [bridge] plugin connected: doc_1 (active=doc_1)
 [watcher] started for doc_1
 ```
 
-不用手动点插件图标。
+不用手动点插件图标。**设计意图**：onlyoc 是后台插件，用户视角看不到任何按钮，所有操作必须由 AI 通过 MCP 发起（`config.json` 的 `buttons: []` 和 `type: "background"` 决定）。侧边栏面板（`isVisual: true` + `isInsideMode: true`）可手动看连接状态和日志，但无任何手动触发按钮。
 
 ### 步骤 6：接 MCP server 到 AI 客户端
 
@@ -151,7 +151,39 @@ python bridge.py
 
 **其他 MCP 客户端**：用 stdio 方式拉起 `mcp_server.py`，工具名 `onlyoc_call`。
 
-### 步骤 7（可选）：纯 HTTP 调用
+### 步骤 7：安装 skill（按需加载命令文档）
+
+onlyoc 采用「按需调用 + skill 懒加载」架构：`mcp_server.py` 的 `onlyoc_call` description 只暴露工具名 enum（58 个），不注入完整参数文档——AI agent 在调用前通过 skill 工具按需加载，省 ~2000 token/轮。
+
+**两种方案**：
+
+| 方案 | 适用场景 | 状态 |
+|---|---|---|
+| **A. 本地 SKILL.md 文件**（**推荐**） | opencode / Claude Code 等传统客户端 | ✅ 可用 |
+| **B. MCP 原生 skill 协议** | 任何支持 MCP skill 的客户端 | 🚧 计划中 |
+
+**方案 A：本地 SKILL.md（推荐）**
+
+`skills/onlyoc/SKILL.md` 随仓库分发。用 `install-skill.ps1` 一键复制到 opencode skill 目录：
+
+```powershell
+.\install-skill.ps1
+```
+
+输出示例：
+
+```
+已安装 SKILL.md -> C:\Users\<user>\.config\opencode\skills\onlyoc\SKILL.md
+MD5 一致，安装成功
+```
+
+安装后**重启 opencode**，AI agent 调 onlyoc 命令时会自动通过 skill 工具按需加载。改 SKILL.md 后重跑此脚本即可更新。
+
+**方案 B：MCP 原生 skill 协议（计划中）**
+
+未来计划让 `mcp_server.py` 通过 MCP `skill/list` + `skill/read` 协议直接暴露 skill，所有 MCP 客户端通用，无需手动复制文件。当前版本未实现。
+
+### 步骤 8（可选）：纯 HTTP 调用
 
 不用 MCP 也能调，直接 POST 到桥：
 
@@ -161,11 +193,13 @@ curl -X POST http://localhost:8766/execute `
   -d '{"tool":"ping","params":{}}'
 ```
 
-`oc.ps1` 提供命令行包装：
+`oc.ps1` 提供命令行包装（无需 MCP，直接打 HTTP）。支持全部 58 个工具名（跟 `mcp_server.py` 的 `SUB_TOOLS` 一致）：
 
 ```powershell
 .\oc.ps1 ping {}
 .\oc.ps1 get_doc_info {}
+.\oc.ps1 list_docs {}
+.\oc.ps1 set_cell_format '{"address":"A1","bold":true,"fill_color":[255,0,0]}'
 ```
 
 ### 验证
@@ -199,7 +233,7 @@ curl -X POST http://localhost:8766/execute -H "Content-Type: application/json" -
 
 > ⚠️ 当前 `reload.ps1` 用强杀关闭，未保存修改会丢失。需要保留成果时先手动 Ctrl+S 保存，或用优雅关闭（开发中）。
 
-## 工具列表（41 命令）
+## 工具列表（58 命令）
 
 全部通过 `onlyoc_call(tool=<命令名>, params={...})` 调用。多文档时加 `doc_id` 参数指定（不传默认操作最近活跃文档）。
 
@@ -309,7 +343,28 @@ has_more? → 继续 / 收尾回复
 
 ## 配置
 
-`rules_config.json` 可热加载：
+### 插件配置（`config.json`）
+
+控制 OnlyOffice 插件如何加载和呈现。这是只读文档（`sync.ps1` 复制，Koko 设计过），大部分用户**不需要改**。字段说明：
+
+| 字段 | 值 | 含义 |
+|---|---|---|
+| `name` | `"onlyoc"` | 插件名 |
+| `guid` | `"asc.{a1e7f3c2-...}"` | OnlyOffice 加载目录名（`%LOCALAPPDATA%\ONLYOFFICE\DesktopEditors\data\sdkjs-plugins\<guid>\`） |
+| `version` | `"0.1.0"` | 插件版本 |
+| `variations[].type` | `"background"` | **后台插件**：OnlyOffice 打开文档时自动启动，不在插件列表显示图标 |
+| `variations[].isVisual` | `true` | 插件有可见 UI（侧边栏面板 `index.html`，显示连接状态和日志） |
+| `variations[].isInsideMode` | `true` | 面板在文档内（不是浮动窗） |
+| `variations[].isModal` | `false` | 非模态（用户可继续操作文档） |
+| `variations[].initDataType` | `"none"` | 无 init data（插件启动时不接收数据） |
+| `variations[].buttons` | `[]` | **无按钮**：所有操作必须由 AI 通过 MCP 发起 |
+| `variations[].EditorsSupport` | `["word","cell","slide","pdf"]` | 支持 4 种编辑器 |
+
+> **设计要点**：`type: "background"` + `isVisual: true` + `buttons: []` 三者组合 = 自动启动、有侧边栏可见、无任何手动入口。这是 onlyoc 的核心定位——纯 AI 控制，不让用户通过插件界面手动操作（避免和 AI 操作冲突）。
+
+### 规则引擎配置（`rules_config.json`）
+
+控制伪轮询触发条件和事件合并行为。可热加载（改文件后下个 watcher 周期自动生效，不用重启）：
 
 ```jsonc
 {
@@ -338,12 +393,33 @@ has_more? → 继续 / 收尾回复
 
 ## 已修复的核心 bug
 
-详见 [CHANGELOG](#)，关键修复：
+详见 git log。关键修复：
+
+### Word/通用
 - `insert_text` 改用 `doc.Push`（原 `InsertContent` 插光标位置，不是末尾）
 - `insert_paragraph_at` 定位插入改用 `doc.AddElement(nPos, oElement)`（原误用 `InsertContent` 第三参）
 - `_SCOPE_KEYS` 手动清单改 `_usedScopeKeys` Set 自动收集（原漏 22 个 key）
 - `runCommand` 的 `recalc` 死参数清理（原存了但 `_drainQueue` 硬编码 false）
 - `Asc.scope` 跨 callCommand 残留防护（每命令前显式置空历史 key，`editorType` 例外）
+
+### Excel（v26.7.9，14 个 sdkjs API 修正）
+
+从 `sdkjs/cell/sdk-all.js` 反查真实 API 后的修正：
+
+- **`get_cell_format`**：Bold/Italic/FontName/FontSize/Underline/Strikeout 是 ApiFont 方法不是 ApiRange 属性。改走 `range.GetCharacters(1, 1000).GetFont().GetXxx()` 路径
+- **`get_merged_cells`**：`sheet.GetMergedCells()` 不存在，改遍历 `cell.MergeArea` property（地址含 `:` 判定是合并区域）
+- **border**：`SetBorderTop/Right/Bottom/Left` 单边方法不存在，改用 `SetBorders(bordersIndex, lineStyle, oColor)` 3 参 API + LineStyle 枚举映射（`thin`→`Thin` 等）
+- **SetFontColor/SetFillColor**：直接传 ApiColor 实例（不要 `{color: ApiColor}` 包装），SDK 内部读 own property `color`，包装会让内部把 ApiColor 当 Xf-like 对象调 `.PZ()` 失败
+- **ApiColor 读取**：cell SDK 只有 `GetRGB()` 返回 number（`(r<<16)|(g<<8)|b`），无 `GetHex/GetRGBA`，读时按位解包成 `[r,g,b]`
+- **underline**：SDK 只接受字符串枚举 `"single"/"double"/"none"`，布尔 `true` 落到 default 分支设成 none。改 `true→"single"`/`false→"none"` 映射
+- **copy_cell_format / clear_cell_format**：颜色传递同步修正（直接传 ApiColor，不用包装）
+- **clear_cell_format border 清空**：用 `SetBorders(idx, "None", color)` 统一清，不用不存在的 `SetBorderXxx("none")`
+- **params 数组字符串容错**：MCP/bridge 链路某环节 JSON.stringify 了数组，加 `_unstr` 反序列化兜底
+
+### 已知 OnlyOffice API 限制（当前版本未提供）
+- `align_horizontal` / `align_vertical` 读取：ApiRange 无 `GetAlignHorizontal/GetAlignVertical`，CellXfs 内部 `asc_getHorAlign` 未公开
+- border 读取：同上 `asc_getBorderTop` 等未公开
+- `ApiFont` 类在 cell SDK 里只有 `GetBold/GetItalic/GetSize/GetName/GetColor` 等，没有 `GetHex/GetRGBA`
 
 ## 依赖
 
