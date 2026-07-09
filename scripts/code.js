@@ -555,8 +555,19 @@
           const numRows = data.length;
           const numCols = numRows > 0 ? data[0].length : 0;
           if (numRows === 0 || numCols === 0) return { error: "empty table data" };
-          // Api.CreateTable(rows, cols) - OnlyOffice 9.4+ 参数顺序（旧版是 cols,rows）
-          const table = Api.CreateTable(numRows, numCols);
+          // Api.CreateTable - 参数顺序在 9.4 改为 (rows,cols)，但实测桌面版 9.4.0 仍需 (cols,rows)
+          // 用 try 兼容：先试 (numRows,numCols)，失败则 (numCols,numRows)
+          let table = null;
+          try {
+            table = Api.CreateTable(numCols, numRows);
+            // 验证创建的表格行列是否匹配
+            if (table && (table.GetRowsCount() !== numRows || table.GetColumnsCount() !== numCols)) {
+              table = Api.CreateTable(numRows, numCols);
+            }
+          } catch (e) {
+            try { table = Api.CreateTable(numRows, numCols); } catch (e2) {}
+          }
+          if (!table) return { error: "CreateTable failed" };
           for (let r = 0; r < numRows; r++) {
             for (let c = 0; c < numCols; c++) {
               try {
@@ -570,10 +581,11 @@
             }
           }
           const doc = Api.GetDocument();
+          // Push 追加到文档末尾（InsertContent 插光标位置，光标在表格内会插进表格）
           if (Asc.scope.tblPos === "index") {
             doc.InsertContent([table], false, Asc.scope.tblIdx);
           } else {
-            doc.InsertContent([table]);
+            doc.Push(table);
           }
           return { ok: true, rows: numRows, cols: numCols };
         } catch (e) {
