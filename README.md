@@ -155,16 +155,9 @@ python bridge.py
 
 onlyoc 采用「按需调用 + skill 懒加载」架构：`mcp_server.py` 的 `onlyoc_call` description 只暴露工具名 enum（58 个），不注入完整参数文档——AI agent 在调用前通过 skill 工具按需加载，省 ~2000 token/轮。
 
-**两种方案**：
+**当前 onlyoc skill 只适配 opencode**（路径：`~/.config/opencode/skills/onlyoc/SKILL.md`）。其他客户端（Cursor / Claude Code / 其他）暂不支持按需加载——需要完整命令参数请直接读 `skills/onlyoc/SKILL.md` 或本 README 的「工具列表」段。
 
-| 方案 | 适用场景 | 状态 |
-|---|---|---|
-| **A. 本地 SKILL.md 文件**（**推荐**） | opencode / Claude Code 等传统客户端 | ✅ 可用 |
-| **B. MCP 原生 skill 协议** | 任何支持 MCP skill 的客户端 | 🚧 计划中 |
-
-**方案 A：本地 SKILL.md（推荐）**
-
-`skills/onlyoc/SKILL.md` 随仓库分发。用 `install-skill.ps1` 一键复制到 opencode skill 目录：
+`skills/onlyoc/SKILL.md` 随仓库分发。用 `install-skill.ps1` 一键复制：
 
 ```powershell
 .\install-skill.ps1
@@ -178,10 +171,6 @@ MD5 一致，安装成功
 ```
 
 安装后**重启 opencode**，AI agent 调 onlyoc 命令时会自动通过 skill 工具按需加载。改 SKILL.md 后重跑此脚本即可更新。
-
-**方案 B：MCP 原生 skill 协议（计划中）**
-
-未来计划让 `mcp_server.py` 通过 MCP `skill/list` + `skill/read` 协议直接暴露 skill，所有 MCP 客户端通用，无需手动复制文件。当前版本未实现。
 
 ### 步骤 8（可选）：纯 HTTP 调用
 

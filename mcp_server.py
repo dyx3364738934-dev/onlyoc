@@ -26,7 +26,7 @@ TOOLS_DOC = """
 OnlyOffice 文档控制桥。58 命令实时读写 Word/Excel/PPT/PDF 文档。
 与 python 文档库（python-docx/python-pptx/openpyxl/PyMuPDF）互补：onlyoc 适合实时协同（用户在 OnlyOffice 编辑时 AI 介入），python 适合创建/批量/读取。详见 onlyoc skill。
 调用：onlyoc_call(tool=<命令名>, params={...}, doc_id=<可选>)。不传 doc_id 默认操作最近活跃文档；多文档先调 list_docs 查看。
-完整命令列表与参数说明：加载 onlyoc skill（skill 工具，name="onlyoc"）。
+完整命令参数：opencode 用户用 skill 工具加载 onlyoc skill（name="onlyoc"，路径 ~/.config/opencode/skills/onlyoc/SKILL.md）。当前只适配 opencode，其他客户端请读 README 的「工具列表」段。
 """
 
 # 58 个子工具名（枚举值）
