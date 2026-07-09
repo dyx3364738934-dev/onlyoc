@@ -26,21 +26,17 @@ plugin_ws = None
 pending = {}
 loop = None
 
-# ===== watcher 配置 =====
+# ===== watcher 配置（参数从 rules_config.json 读，这里只留运行时常量）=====
 WATCHER_INTERVAL = 8       # poll 间隔（秒）
-WATCHER_STABLE_TIME = 12   # 变化稳定判定时间（秒）
+WATCHER_STABLE_TIME = 12   # 变化稳定判定时间（秒），到时认为用户停笔
 WATCHER_COOLDOWN = 90      # 通知后冷却（秒）
-WATCHER_KEYWORDS = ["@ai", "@小雪", "小雪帮我", "小雪看看", "@AI", "小雪"]
 WATCHER_ENABLED = os.environ.get("AI_BRIDGE_WATCHER", "1") == "1"
 
-watcher_state = {
+# watcher 运行状态（不含文档内容--文档状态单一真值源在 rules.doc_state）
+watcher_runtime = {
     "last_stable_hash": None,
     "last_stable_len": 0,
-    "current_hash": None,
-    "changing": False,
-    "last_change_time": 0,
     "last_notify_time": 0,
-    "keyword_triggered": False,
 }
 
 
@@ -158,70 +154,63 @@ def _detect_patterns(text, delta):
 
 
 def _analyze_change(text, editor_type=""):
-    """分析文档变化，调用 rules 引擎记录事件 + 决定通知"""
+    """分析文档变化，调用 rules 引擎记录事件 + 决定通知。
+    状态单一真值源在 rules.doc_state，本函数只负责通知逻辑。"""
     now = time.time()
+    keywords = rules.config.get("keywords", [])
 
     # 关键词检测（立即触发，不用等稳定）
-    for kw in WATCHER_KEYWORDS:
+    for kw in keywords:
         if kw in text:
             rules.record_event(
                 "keyword",
                 '检测到关键词 "' + kw + '"',
                 suggestions=["在 opencode 里说\"处理文档\"我就来"],
             )
-            if now - watcher_state["last_notify_time"] > 30:
+            if now - watcher_runtime["last_notify_time"] > 30:
                 msg = '检测到关键词 "' + kw + '"。在 opencode 里说"处理文档"我就来。'
                 send_toast("onlyoc · 关键词触发", msg)
                 _send_plugin_log(msg, "suggest")
-                watcher_state["last_notify_time"] = now
+                watcher_runtime["last_notify_time"] = now
             return
-
-    # 首次初始化
-    if watcher_state["current_hash"] is None:
-        watcher_state["current_hash"] = rules.doc_state["hash"]
-        watcher_state["last_stable_hash"] = rules.doc_state["hash"]
-        watcher_state["last_stable_len"] = rules.doc_state["text_len"]
-        return
 
     current_hash = rules.doc_state["hash"]
     text_len = rules.doc_state["text_len"]
+    changing = rules.doc_state["changing"]
+    last_change = rules.doc_state["last_change_time"]
 
-    # 检测变化
-    if current_hash != watcher_state["current_hash"]:
-        watcher_state["current_hash"] = current_hash
-        watcher_state["last_change_time"] = now
-        watcher_state["changing"] = True
+    # 首次初始化
+    if watcher_runtime["last_stable_hash"] is None:
+        watcher_runtime["last_stable_hash"] = current_hash
+        watcher_runtime["last_stable_len"] = text_len
         return
 
-    # hash 没变
-    if watcher_state["changing"]:
-        if now - watcher_state["last_change_time"] > WATCHER_STABLE_TIME:
-            watcher_state["changing"] = False
-            if current_hash != watcher_state["last_stable_hash"]:
-                delta = text_len - watcher_state["last_stable_len"]
-                sign = "+" if delta >= 0 else ""
-                # 模式检测
-                suggestions = _detect_patterns(text, delta)
-                # 记录事件到 rules
-                event_type = "paste" if delta > 200 else ("delete" if delta < -50 else "edit")
-                rules.record_event(
-                    event_type,
-                    "文档变化（" + sign + str(delta) + "字，共" + str(text_len) + "字）",
-                    delta=delta,
-                    suggestions=suggestions,
-                )
-                if suggestions and now - watcher_state["last_notify_time"] > WATCHER_COOLDOWN:
+    # rules 已经判了 changing，这里只在"刚进入稳定"时通知
+    if not changing and watcher_runtime["last_stable_hash"] != current_hash:
+        # 确认稳定窗口已过（rules 用 completion_idle_seconds，这里用 WATCHER_STABLE_TIME 双重确认）
+        if now - last_change >= WATCHER_STABLE_TIME:
+            delta = text_len - watcher_runtime["last_stable_len"]
+            sign = "+" if delta >= 0 else ""
+            suggestions = _detect_patterns(text, delta)
+            event_type = "paste" if delta > 200 else ("delete" if delta < -50 else "edit")
+            rules.record_event(
+                event_type,
+                "文档变化（" + sign + str(delta) + "字，共" + str(text_len) + "字）",
+                delta=delta,
+                suggestions=suggestions,
+            )
+            if now - watcher_runtime["last_notify_time"] > WATCHER_COOLDOWN:
+                if suggestions:
                     msg = suggestions[0] + '。在 opencode 说"看看"我来处理。'
                     send_toast("onlyoc · 建议", msg)
                     _send_plugin_log("【建议】" + msg, "suggest")
-                    watcher_state["last_notify_time"] = now
-                elif not suggestions and now - watcher_state["last_notify_time"] > WATCHER_COOLDOWN:
+                else:
                     msg = '文档有变化（' + sign + str(delta) + '字，共' + str(text_len) + '字）。在 opencode 说"看看文档"我来分析。'
                     send_toast("onlyoc · 文档变化", msg)
                     _send_plugin_log(msg, "suggest")
-                    watcher_state["last_notify_time"] = now
-                watcher_state["last_stable_hash"] = current_hash
-                watcher_state["last_stable_len"] = text_len
+                watcher_runtime["last_notify_time"] = now
+            watcher_runtime["last_stable_hash"] = current_hash
+            watcher_runtime["last_stable_len"] = text_len
 
 
 async def watcher_loop():
@@ -270,8 +259,13 @@ async def plugin_handler(websocket):
             if not fut.done():
                 fut.set_result({"error": "plugin disconnected"})
         pending.clear()
-        watcher_state["current_hash"] = None
-        watcher_state["changing"] = False
+        # 重置 watcher 运行状态 + rules 文档状态（断连后旧文档状态失效）
+        watcher_runtime["last_stable_hash"] = None
+        watcher_runtime["last_stable_len"] = 0
+        rules.doc_state["hash"] = ""
+        rules.doc_state["changing"] = False
+        rules.doc_state["last_change_time"] = 0
+        rules.active_region = None
         print("[bridge] plugin disconnected")
 
 
@@ -301,7 +295,6 @@ async def handle_execute(request):
         return web.json_response({"error": "no plugin connected (open a document in OnlyOffice with AI Bridge plugin running)"}, status=503)
 
     cmd_id = data.get("id") or uuid.uuid4().hex
-    params = data.get("params", {})
     timeout = float(data.get("timeout", 30))
 
     fut = loop.create_future()
@@ -327,11 +320,6 @@ async def handle_status(request):
         "plugin_connected": plugin_ws is not None,
         "pending_commands": len(pending),
         "watcher_enabled": WATCHER_ENABLED,
-        "watcher_state": {
-            "current_hash": watcher_state["current_hash"],
-            "changing": watcher_state["changing"],
-            "last_stable_len": watcher_state["last_stable_len"],
-        },
         "rules_state": rules.get_state_summary(),
     })
 

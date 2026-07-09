@@ -123,15 +123,10 @@ class Rules:
             now = time.time()
             new_hash = hashlib.md5(text.encode("utf-8")).hexdigest()
 
-            # 段落拆分（Word 用换行，Excel 用制表符行，PPT 用分页符）
-            if editor_type == "word":
-                paragraphs = text.split("\n")
-            elif editor_type == "cell":
-                paragraphs = text.split("\n")
-            elif editor_type == "slide":
-                paragraphs = text.split("\f")
-            else:
-                paragraphs = text.split("\n")
+            # 规范化换行符（OnlyOffice GetText 可能返回带 \r 的文本）
+            clean = text.replace("\r\n", "\n").replace("\r", "")
+            sep = "\f" if editor_type == "slide" else "\n"
+            paragraphs = clean.split(sep) if clean else []
 
             old_hash = self.doc_state["hash"]
             old_paragraphs = self.doc_state.get("paragraphs", [])
@@ -225,11 +220,12 @@ class Rules:
                 idle = now - last_change
                 idle_required = cfg.get("completion_idle_seconds", 30)
                 if idle >= idle_required:
-                    # 检查最后段落是否有完成标点
+                    # 检查最后段落是否有完成标点（\n\n 在 split 后不会出现，过滤掉）
                     paras = [p for p in self.doc_state["paragraphs"] if p.strip()]
                     if paras:
                         last_para = paras[-1]
-                        has_punct = any(last_para.rstrip().endswith(p) for p in cfg.get("completion_punctuation", []))
+                        puncts = [p for p in cfg.get("completion_punctuation", []) if p != "\n\n"]
+                        has_punct = any(last_para.rstrip().endswith(p) for p in puncts)
                         if has_punct:
                             triggers.append({
                                 "type": "completion",

@@ -35,13 +35,17 @@
   };
 
   // ===== callCommand 队列（串行执行，每个命令携带自己的 scope）=====
+  const CMD_TIMEOUT = 30000; // 30 秒超时兜底
   let _cmdQueue = [];
   let _cmdRunning = false;
   let _currentResolve = null;
+  let _cmdId = 0;           // 递增命令 id，防重复回调
+  let _currentCmdId = 0;
+  let _cmdTimer = null;     // 超时 timer
 
   const runCommand = (scope, func) => {
-    return new Promise((resolve) => {
-      _cmdQueue.push({ scope: scope || {}, func, resolve });
+    return new Promise((resolve, reject) => {
+      _cmdQueue.push({ scope: scope || {}, func, resolve, reject });
       _drainQueue();
     });
   };
@@ -50,7 +54,14 @@
     if (_cmdRunning || _cmdQueue.length === 0) return;
     _cmdRunning = true;
     const item = _cmdQueue.shift();
-    // 在真正执行前才设置 scope，避免被后续命令覆盖
+    _currentCmdId = ++_cmdId;
+    const thisCmdId = _currentCmdId;
+    // 清理旧 scope key（保留 editorType）防止残留脏数据
+    for (const k in Asc.scope) {
+      if (k !== "editorType" && Object.prototype.hasOwnProperty.call(Asc.scope, k)) {
+        try { delete Asc.scope[k]; } catch (e) {}
+      }
+    }
     const scope = item.scope;
     for (const k in scope) {
       if (Object.prototype.hasOwnProperty.call(scope, k)) {
@@ -58,16 +69,28 @@
       }
     }
     _currentResolve = item.resolve;
+    // 超时兜底：回调不触发时自动 reject，避免队列永久死锁
+    _cmdTimer = setTimeout(() => {
+      if (thisCmdId !== _currentCmdId) return;
+      _cmdRunning = false;
+      _currentResolve = null;
+      _cmdTimer = null;
+      item.reject({ error: "command timeout (" + (CMD_TIMEOUT / 1000) + "s)" });
+      _drainQueue();
+    }, CMD_TIMEOUT);
     try {
       Asc.plugin.callCommand(item.func, false);
     } catch (e) {
+      if (_cmdTimer) { clearTimeout(_cmdTimer); _cmdTimer = null; }
       _cmdRunning = false;
+      _currentResolve = null;
       item.resolve({ error: "callCommand failed: " + e.message });
       _drainQueue();
     }
   };
 
   Asc.plugin.onCommandCallback = (result) => {
+    if (_cmdTimer) { clearTimeout(_cmdTimer); _cmdTimer = null; }
     _cmdRunning = false;
     if (_currentResolve) {
       const r = _currentResolve;
@@ -85,22 +108,15 @@
     _drainQueue();
   };
 
-  // helper: 在 callCommand 内查找第 N 个表格（0-based，按表格出现顺序）
-  // 返回 { table, elementIndex } 或 null
-  const _findTableScript = function () {
-    const doc = Api.GetDocument();
-    const count = doc.GetElementsCount();
-    let tableFound = -1;
-    for (let i = 0; i < count; i++) {
-      const el = doc.GetElement(i);
-      if (el && el.GetClassType && el.GetClassType() === "table") {
-        tableFound++;
-        if (tableFound === Asc.scope._tblIdx) {
-          return { table: el, elementIndex: i };
-        }
-      }
+  const _flushQueue = (reason) => {
+    if (_cmdTimer) { clearTimeout(_cmdTimer); _cmdTimer = null; }
+    _cmdRunning = false;
+    _currentResolve = null;
+    const stuck = _cmdQueue;
+    _cmdQueue = [];
+    for (const item of stuck) {
+      try { item.reject({ error: reason }); } catch (e) {}
     }
-    return null;
   };
 
   // ===== 工具集 =====
@@ -131,12 +147,20 @@
           } else if (editorType === "cell") {
             const sheet = Api.GetActiveSheet();
             const used = sheet.GetUsedRange();
+            // 不调 GetAddress()（callCommand 序列化下行为不稳定），手动构造
+            const rows = used ? used.GetRowsCount() : 0;
+            const cols = used ? used.GetColumnsCount() : 0;
+            const _cl = function (n) {
+              let s = "";
+              while (n > 0) { const r = (n - 1) % 26; s = String.fromCharCode(65 + r) + s; n = Math.floor((n - 1) / 26); }
+              return s;
+            };
             return {
               editorType: editorType,
               sheetName: sheet.GetName(),
-              usedRange: used ? used.GetAddress() : null,
-              rowCount: used ? used.GetRowsCount() : 0,
-              colCount: used ? used.GetColumnsCount() : 0
+              usedRange: (rows > 0 && cols > 0) ? ("A1:" + _cl(cols) + rows) : null,
+              rowCount: rows,
+              colCount: cols
             };
           } else if (editorType === "slide") {
             const pres = Api.GetPresentation();
@@ -161,7 +185,8 @@
             const paras = doc.GetAllParagraphs();
             const lines = [];
             for (let i = 0; i < paras.length; i++) {
-              lines.push(paras[i].GetText ? paras[i].GetText() : "");
+              const t = paras[i].GetText ? paras[i].GetText() : "";
+              lines.push(t.replace(/[\r\n]+/g, ""));  // 去掉所有换行符（段落内不应有换行）
             }
             return { editorType: editorType, paragraphCount: paras.length, text: lines.join("\n") };
           } else if (editorType === "cell") {
@@ -170,17 +195,23 @@
             if (!used) return { editorType: editorType, text: "", range: null };
             const rows = used.GetRowsCount();
             const cols = used.GetColumnsCount();
-            // usedRange 起点固定 A1(0,0)，不依赖 GetRow()/GetColumn()
+            // 不调 GetAddress()（callCommand 序列化下行为不稳定），手动构造
             const lines = [];
             for (let r = 0; r < rows; r++) {
               const cells = [];
               for (let c = 0; c < cols; c++) {
                 const cell = sheet.GetRangeByNumber(r, c);
-                cells.push(cell ? (cell.GetValue() || "") : "");
+                const v = cell ? cell.GetValue() : "";
+                cells.push(v === null || v === undefined ? "" : v);
               }
               lines.push(cells.join("\t"));
             }
-            return { editorType: editorType, range: used.GetAddress(), text: lines.join("\n") };
+            const _cl = function (n) {
+              let s = "";
+              while (n > 0) { const rem = (n - 1) % 26; s = String.fromCharCode(65 + rem) + s; n = Math.floor((n - 1) / 26); }
+              return s;
+            };
+            return { editorType: editorType, range: "A1:" + _cl(cols) + rows, text: lines.join("\n") };
           } else if (editorType === "slide") {
             const pres = Api.GetPresentation();
             const count = pres.GetSlidesCount();
@@ -213,17 +244,21 @@
         const editorType = Asc.scope.editorType;
         try {
           if (editorType === "word") {
+            // 用文档元素遍历，index = 文档元素索引（和 delete/update/format 一致）
             const doc = Api.GetDocument();
-            const paras = doc.GetAllParagraphs();
+            const count = doc.GetElementsCount();
             const out = [];
-            for (let i = 0; i < paras.length; i++) {
-              const p = paras[i];
-              let style = "Normal";
-              try { style = p.GetStyle().GetName(); } catch (e) {}
-              const t = p.GetText ? p.GetText() : "";
-              out.push({ index: i, style: style, text: t.length > 150 ? t.substring(0, 150) + "..." : t });
+            for (let i = 0; i < count; i++) {
+              const el = doc.GetElement(i);
+              const ct = el.GetClassType ? el.GetClassType() : "";
+              if (ct === "paragraph") {
+                let style = "Normal";
+                try { style = el.GetStyle().GetName(); } catch (e) {}
+                const t = el.GetText ? el.GetText() : "";
+                out.push({ index: i, style: style, text: t.length > 150 ? t.substring(0, 150) + "..." : t });
+              }
             }
-            return { editorType: editorType, paragraphCount: paras.length, paragraphs: out };
+            return { editorType: editorType, paragraphCount: out.length, paragraphs: out };
           } else if (editorType === "cell") {
             const sheet = Api.GetActiveSheet();
             const used = sheet.GetUsedRange();
@@ -235,8 +270,8 @@
               for (let c = 0; c < cols; c++) {
                 const cell = sheet.GetRangeByNumber(r, c);
                 const addr = cell ? cell.GetAddress() : "";
-                const val = cell ? (cell.GetValue() || "") : "";
-                cells.push({ address: addr, value: val });
+                const v = cell ? cell.GetValue() : "";
+                cells.push({ address: addr, value: v === null || v === undefined ? "" : v });
               }
             }
             return { editorType: editorType, range: used.GetAddress(), rowCount: rows, colCount: cols, cells: cells };
@@ -488,9 +523,10 @@
               try {
                 const cell = table.GetCell(r, c);
                 if (cell) {
-                  const content = cell.GetContent();
-                  for (let p = 0; p < content.length; p++) {
-                    text += (content[p].GetText ? content[p].GetText() : "") + (p < content.length - 1 ? "\n" : "");
+                  const docContent = cell.GetContent();
+                  const paras = docContent.GetAllParagraphs();
+                  for (let p = 0; p < paras.length; p++) {
+                    text += (paras[p].GetText ? paras[p].GetText() : "") + (p < paras.length - 1 ? "\n" : "");
                   }
                 }
               } catch (e) { text = "[error: " + e + "]"; }
@@ -519,13 +555,15 @@
           const numRows = data.length;
           const numCols = numRows > 0 ? data[0].length : 0;
           if (numRows === 0 || numCols === 0) return { error: "empty table data" };
-          const table = Api.CreateTable(numCols, numRows);
+          // Api.CreateTable(rows, cols) - OnlyOffice 9.4+ 参数顺序（旧版是 cols,rows）
+          const table = Api.CreateTable(numRows, numCols);
           for (let r = 0; r < numRows; r++) {
             for (let c = 0; c < numCols; c++) {
               try {
                 const cell = table.GetCell(r, c);
-                const content = cell.GetContent();
-                const para = content[0];
+                const docContent = cell.GetContent();
+                const paras = docContent.GetAllParagraphs();
+                const para = paras[0];
                 para.RemoveAllElements();
                 para.AddText(String(data[r][c] !== undefined ? data[r][c] : ""));
               } catch (e) {}
@@ -569,8 +607,9 @@
           if (!table) return { error: "table not found" };
           const cell = table.GetCell(Asc.scope.ucRow, Asc.scope.ucCol);
           if (!cell) return { error: "cell not found at (" + Asc.scope.ucRow + "," + Asc.scope.ucCol + ")" };
-          const content = cell.GetContent();
-          const para = content[0];
+          const docContent = cell.GetContent();
+          const paras = docContent.GetAllParagraphs();
+          const para = paras[0];
           para.RemoveAllElements();
           para.AddText(Asc.scope.ucText);
           return { ok: true };
@@ -605,15 +644,17 @@
           try { colCount = table.GetColumnsCount(); } catch (e) {
             try { colCount = table.GetRow(0).GetCellsCount(); } catch (e2) {}
           }
-          // AddRow() 不传参数，加到末尾
-          table.AddRow();
+          // AddRow(oCell, isBefore) - 传最后一行第一个 cell，加到末尾
+          const lastRowCell = table.GetCell(oldRowCount - 1, 0);
+          if (lastRowCell) table.AddRow(lastRowCell, false);
           const newRowCount = table.GetRowsCount();
           // 填充新行
           for (let c = 0; c < colCount && c < values.length; c++) {
             const cell = table.GetCell(newRowCount - 1, c);
-            const content = cell.GetContent();
-            content[0].RemoveAllElements();
-            content[0].AddText(String(values[c] !== undefined ? values[c] : ""));
+            const docContent = cell.GetContent();
+            const paras = docContent.GetAllParagraphs();
+            paras[0].RemoveAllElements();
+            paras[0].AddText(String(values[c] !== undefined ? values[c] : ""));
           }
           return { ok: true, rowCount: newRowCount };
         } catch (e) {
@@ -647,8 +688,9 @@
           try { oldColCount = table.GetColumnsCount(); } catch (e) {
             try { oldColCount = table.GetRow(0).GetCellsCount(); } catch (e2) {}
           }
-          // AddColumn() 不传参数，加到末尾
-          table.AddColumn();
+          // AddColumn(oCell, isBefore) - 传第一行最后一个 cell，加到末尾
+          const lastColCell = table.GetCell(0, oldColCount - 1);
+          if (lastColCell) table.AddColumn(lastColCell, false);
           let newColCount = oldColCount + 1;
           try { newColCount = table.GetColumnsCount(); } catch (e) {
             try { newColCount = table.GetRow(0).GetCellsCount(); } catch (e2) {}
@@ -656,9 +698,10 @@
           // 填充新列
           for (let r = 0; r < rowCount && r < values.length; r++) {
             const cell = table.GetCell(r, newColCount - 1);
-            const content = cell.GetContent();
-            content[0].RemoveAllElements();
-            content[0].AddText(String(values[r] !== undefined ? values[r] : ""));
+            const docContent = cell.GetContent();
+            const paras = docContent.GetAllParagraphs();
+            paras[0].RemoveAllElements();
+            paras[0].AddText(String(values[r] !== undefined ? values[r] : ""));
           }
           return { ok: true, colCount: newColCount };
         } catch (e) {
@@ -686,8 +729,9 @@
             }
           }
           if (!table) return { error: "table not found" };
-          // RemoveRow(oCell) - 参数是单元格，不是行号
+          // RemoveRow(oCell) - 参数是单元格
           const _delRowCell = table.GetCell(Asc.scope.drRow, 0);
+          if (!_delRowCell) return { error: "row not found: " + Asc.scope.drRow };
           table.RemoveRow(_delRowCell);
           return { ok: true, rowCount: table.GetRowsCount() };
         } catch (e) {
@@ -715,8 +759,9 @@
             }
           }
           if (!table) return { error: "table not found" };
-          // RemoveColumn(oCell) - 参数是单元格，不是列号
+          // RemoveColumn(oCell) - 参数是单元格
           const _delColCell = table.GetCell(0, Asc.scope.dcCol);
+          if (!_delColCell) return { error: "col not found: " + Asc.scope.dcCol };
           table.RemoveColumn(_delColCell);
           let _retColCount = 0;
           try { _retColCount = table.GetColumnsCount(); } catch (e) {
@@ -757,11 +802,12 @@
           // 解析范围 "A1:C3" 或 "A1" -> 0-based 起始/结束行列
           const parts = rangeStr.split(":");
           const parseAddr = function (addr) {
-            const m = addr.match(/^([A-Z]+)(\d+)$/);
+            const m = addr.match(/^([A-Za-z]+)(\d+)$/);
             if (!m) return null;
             let col = 0;
-            for (let i = 0; i < m[1].length; i++) {
-              col = col * 26 + (m[1].charCodeAt(i) - 64);
+            const letters = m[1].toUpperCase();
+            for (let i = 0; i < letters.length; i++) {
+              col = col * 26 + (letters.charCodeAt(i) - 64);
             }
             return { row: parseInt(m[2], 10) - 1, col: col - 1 };
           };
@@ -779,7 +825,8 @@
             const row = [];
             for (let c = 0; c < numCols; c++) {
               const cell = sheet.GetRangeByNumber(start.row + r, start.col + c);
-              row.push(cell ? (cell.GetValue() || "") : "");
+              const v = cell ? cell.GetValue() : "";
+              row.push(v === null || v === undefined ? "" : v);
             }
             data.push(row);
           }
@@ -801,18 +848,28 @@
           const data = JSON.parse(Asc.scope.srData);
           const rangeStr = Asc.scope.srRange;
           // 解析起始单元格（如 "B3" -> row=2, col=1，0-based）
-          const m = rangeStr.match(/^([A-Z]+)(\d+)/);
+          const m = rangeStr.match(/^([A-Za-z]+)(\d+)/);
           if (!m) return { error: "invalid range format" };
           let startCol = 0;
-          for (let i = 0; i < m[1].length; i++) {
-            startCol = startCol * 26 + (m[1].charCodeAt(i) - 64);
+          const letters = m[1].toUpperCase();
+          for (let i = 0; i < letters.length; i++) {
+            startCol = startCol * 26 + (letters.charCodeAt(i) - 64);
           }
           const startRow = parseInt(m[2], 10) - 1;
           const startColIdx = startCol - 1;
           for (let r = 0; r < data.length; r++) {
             for (let c = 0; c < data[r].length; c++) {
               const cell = sheet.GetRangeByNumber(startRow + r, startColIdx + c);
-              if (cell) cell.SetValue(String(data[r][c] !== undefined ? data[r][c] : ""));
+              if (cell) {
+                const v = data[r][c];
+                if (v === undefined || v === null) {
+                  cell.SetValue("");
+                } else if (typeof v === "number") {
+                  cell.SetValue(v);  // 数字保持数字类型，不转字符串
+                } else {
+                  cell.SetValue(String(v));
+                }
+              }
             }
           }
           return { ok: true, rows: data.length, cols: data[0] ? data[0].length : 0 };
@@ -833,7 +890,8 @@
           const _colLetter = function (n) {
             let s = "";
             while (n > 0) {
-              s = String.fromCharCode(64 + (n % 26)) + s;
+              const rem = (n - 1) % 26;
+              s = String.fromCharCode(65 + rem) + s;
               n = Math.floor((n - 1) / 26);
             }
             return s;
@@ -845,13 +903,14 @@
             const row = [];
             for (let c = 0; c < cols; c++) {
               const cell = sheet.GetRangeByNumber(r, c);
-              row.push(cell ? (cell.GetValue() || "") : "");
+              const v = cell ? cell.GetValue() : "";
+              row.push(v === null || v === undefined ? "" : v);
             }
             data.push(row);
           }
           let _addr = "";
           try { _addr = used.GetAddress(); } catch (e) {}
-          return { range: _addr || (_colLetter(cols) + rows), rows: rows, cols: cols, data: data };
+          return { range: _addr || ("A1:" + _colLetter(cols) + rows), rows: rows, cols: cols, data: data };
         } catch (e) {
           return { error: String(e) };
         }
@@ -1050,7 +1109,12 @@
     try {
       ws = new WebSocket(BRIDGE_URL);
       ws.onopen = () => { setStatus(true); log("connected to " + BRIDGE_URL); };
-      ws.onclose = () => { setStatus(false); log("disconnected, retry in 3s"); setTimeout(connect, 3000); };
+      ws.onclose = () => {
+        setStatus(false);
+        log("disconnected, retry in 3s");
+        _flushQueue("connection lost");
+        setTimeout(connect, 3000);
+      };
       ws.onerror = () => { log("ws error"); };
       ws.onmessage = (e) => {
         try { handleCommand(JSON.parse(e.data)); }
