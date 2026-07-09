@@ -1,6 +1,6 @@
 ---
 name: onlyoc
-description: OnlyOffice 文档控制桥（41 命令）。通过 onlyoc MCP 工具实时读写 Word/Excel/PPT/PDF 文档内容。当用户要操作 OnlyOffice 文档、编辑 docx/xlsx/pptx/pdf、提到 onlyoc，或需要文档读写能力时使用。
+description: OnlyOffice 文档控制桥（58 命令）。通过 onlyoc MCP 工具实时读写 Word/Excel/PPT/PDF 文档内容。当用户要操作 OnlyOffice 文档、编辑 docx/xlsx/pptx/pdf、提到 onlyoc，或需要文档读写能力时使用。
 ---
 
 # onlyoc 命令文档
@@ -103,6 +103,35 @@ get_sheets() - 列出所有工作表（name/index/active）
 get_range(range) - 读范围，如 "A1:C3" 或 "A1"，返回 2D 数组
 set_range(range, data) - 写范围，range 是起始单元格如 "A1"，data 是 2D 数组
 get_used_range() - 读活动表已用区域全部单元格
+
+### 单元格格式
+
+set_cell_format(address, bold?, italic?, underline?, strike?, font_size?, font_name?, color?, fill_color?, align_horizontal?, align_vertical?, wrap_text?, indent?, number_format?, border_top?, border_right?, border_bottom?, border_left?) - 设单元格格式（只改提供的字段）。address 可为单个单元格或区域（如 "A1:C3"）。color/fill_color 支持 [r,g,b]/[[r,g,b]]/"white"/"black"/#RRGGBB。align_horizontal: "left"/"center"/"right"。align_vertical: "top"/"center"/"bottom"。border 样式: "none"/"thin"/"medium"/"thick"。number_format 如 "¥#,##0"/"0.00%"/"yyyy-mm-dd"
+get_cell_format(address) - 读单元格格式，返回 {bold, italic, font_size, font_name, color, fill_color, align_horizontal, align_vertical, wrap_text, number_format}
+copy_cell_format(src, dst) - 从 src 地址复制格式到 dst 地址
+clear_cell_format(address) - 清除所有格式（恢复默认）
+
+### 列宽行高
+
+set_column_width(col_letter, width) - 设列宽（col_letter 如 "A"/"B"）
+get_column_width(col_letter) - 读列宽
+set_row_height(row, height) - 设行高（row 1-based）
+get_row_height(row) - 读行高
+auto_fit_column(col_letter) - 按内容自动调整列宽
+auto_fit_all_columns() - 自动调整所有已用列宽
+
+### 合并单元格
+
+merge_cells(range) - 合并区域（如 "A1:K1"）
+unmerge_cells(range) - 拆分合并
+get_merged_cells() - 列出所有合并区域地址
+
+### 行列结构
+
+insert_rows(row, count=1) - 在 row 处插入 count 行（row 1-based，插入在此行之前）
+delete_rows(row, count=1) - 从 row 处删除 count 行
+insert_columns(col, count=1) - 在 col 处插入列（col 可为字母 "A" 或 1-based 数字）
+delete_columns(col, count=1) - 从 col 处删除列
 
 ## PPT
 

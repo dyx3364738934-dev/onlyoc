@@ -255,7 +255,7 @@
         pshTR: tc ? tc.r : 0, pshTG: tc ? tc.g : 0, pshTB: tc ? tc.b : 0, pshTA: tc ? tc.a : 255,
         pshFontSize: fontSize, pshBold: bold, pshAlign: align, pshFontName: fontName
       }, function () {
-        var buildColor = function (r, g, b, a) { return a < 255 ? Api.RGBA(r, g, b, a) : Api.CreateRGBColor(r, g, b); };
+        var buildColor = function (r, g, b, a) { return a < 255 ? Api.RGBA(r, g, b, a) : Api.CreateColorFromRGB(r, g, b); };
         try {
           var doc = Api.GetDocument();
           var count = doc.GetPagesCount();
@@ -321,7 +321,7 @@
         ptAlign: align, ptFontName: fontName,
         ptTR: tc ? tc.r : 0, ptTG: tc ? tc.g : 0, ptTB: tc ? tc.b : 0, ptTA: tc ? tc.a : 255
       }, function () {
-        var buildColor = function (r, g, b, a) { return a < 255 ? Api.RGBA(r, g, b, a) : Api.CreateRGBColor(r, g, b); };
+        var buildColor = function (r, g, b, a) { return a < 255 ? Api.RGBA(r, g, b, a) : Api.CreateColorFromRGB(r, g, b); };
         try {
           var doc = Api.GetDocument();
           var count = doc.GetPagesCount();
@@ -1285,6 +1285,524 @@
       });
     },
 
+    // ========== Excel 格式 ==========
+    set_cell_format: async (params) => {
+      if (!params || !params.address) return { error: "missing address (e.g. 'B3' or 'A1:C3')" };
+      // 容错：params 在 MCP/bridge 链路上可能被某个环节 JSON.stringify 过，
+      // 数组参数变成字符串 "[r,g,b]"，这里反序列化回来
+      const _unstr = (v) => {
+        if (typeof v === "string" && v.length > 0 && (v[0] === "[" || v[0] === "{")) {
+          try { return JSON.parse(v); } catch (e) { return v; }
+        }
+        return v;
+      };
+      const fc = params.color !== undefined ? parseColor(_unstr(params.color), 255) : null;
+      const fillC = params.fill_color !== undefined ? parseColor(_unstr(params.fill_color), 255) : null;
+      const scope = {
+        scfAddr: params.address,
+        scfHasBold: params.bold !== undefined,
+        scfBold: params.bold === true,
+        scfHasItalic: params.italic !== undefined,
+        scfItalic: params.italic === true,
+        scfHasUnderline: params.underline !== undefined,
+        scfUnderline: params.underline === true,
+        scfHasStrike: params.strike !== undefined,
+        scfStrike: params.strike === true,
+        scfHasFontSize: params.font_size !== undefined,
+        scfFontSize: params.font_size !== undefined ? parseFloat(params.font_size) : 0,
+        scfHasFontName: params.font_name !== undefined,
+        scfFontName: params.font_name || "",
+        scfHasColor: fc !== null,
+        scfColorR: fc ? fc.r : 0,
+        scfColorG: fc ? fc.g : 0,
+        scfColorB: fc ? fc.b : 0,
+        scfHasFillColor: fillC !== null,
+        scfFillR: fillC ? fillC.r : 0,
+        scfFillG: fillC ? fillC.g : 0,
+        scfFillB: fillC ? fillC.b : 0,
+        scfHasAlignH: params.align_horizontal !== undefined,
+        scfAlignH: params.align_horizontal || "left",
+        scfHasAlignV: params.align_vertical !== undefined,
+        scfAlignV: params.align_vertical || "center",
+        scfHasWrap: params.wrap_text !== undefined,
+        scfWrap: params.wrap_text === true,
+        scfHasIndent: params.indent !== undefined,
+        scfIndent: params.indent !== undefined ? parseInt(params.indent, 10) : 0,
+        scfHasNumFmt: params.number_format !== undefined,
+        scfNumFmt: params.number_format || "",
+        scfHasBorderTop: params.border_top !== undefined,
+        scfBorderTop: params.border_top || "none",
+        scfHasBorderRight: params.border_right !== undefined,
+        scfBorderRight: params.border_right || "none",
+        scfHasBorderBottom: params.border_bottom !== undefined,
+        scfBorderBottom: params.border_bottom || "none",
+        scfHasBorderLeft: params.border_left !== undefined,
+        scfBorderLeft: params.border_left || "none"
+      };
+      return runCommand(scope, function () {
+        try {
+          const sheet = Api.GetActiveSheet();
+          const range = sheet.GetRange(Asc.scope.scfAddr);
+          if (!range) return { error: "invalid range: " + Asc.scope.scfAddr };
+          if (Asc.scope.scfHasBold) range.SetBold(Asc.scope.scfBold);
+          if (Asc.scope.scfHasItalic) range.SetItalic(Asc.scope.scfItalic);
+          if (Asc.scope.scfHasUnderline) {
+            // SetUnderline 只接受字符串枚举："single"/"singleAccounting"/"double"/"doubleAccounting"/"none"
+            // boolean 转字符串：true → "single"，false → "none"，字符串直传
+            const u = Asc.scope.scfUnderline;
+            if (u === true) range.SetUnderline("single");
+            else if (u === false) range.SetUnderline("none");
+            else range.SetUnderline(String(u));
+          }
+          if (Asc.scope.scfHasStrike) range.SetStrikeout(Asc.scope.scfStrike);
+          if (Asc.scope.scfHasFontSize) range.SetFontSize(Asc.scope.scfFontSize);
+          if (Asc.scope.scfHasFontName) range.SetFontName(Asc.scope.scfFontName);
+          // SetFontColor / SetFillColor 直接传 ApiColor 实例（不是 {color: ...} 包装）
+          // sdkjs cell/sdk-all.js line 18454/18462：setFillColor("No Fill"===J?null:J.color)
+          // J 是 ApiColor 实例，J.color 是 own property "color"。直接传 ApiColor 成功；
+          // 包成 {color: ApiColor} 会让内部把 ApiColor 当成 Xf-like 对象调 .PZ() 失败。
+          if (Asc.scope.scfHasColor) range.SetFontColor(Api.CreateColorFromRGB(Asc.scope.scfColorR, Asc.scope.scfColorG, Asc.scope.scfColorB));
+          if (Asc.scope.scfHasFillColor) range.SetFillColor(Api.CreateColorFromRGB(Asc.scope.scfFillR, Asc.scope.scfFillG, Asc.scope.scfFillB));
+          if (Asc.scope.scfHasAlignH) range.SetAlignHorizontal(Asc.scope.scfAlignH);
+          if (Asc.scope.scfHasAlignV) range.SetAlignVertical(Asc.scope.scfAlignV);
+          if (Asc.scope.scfHasWrap) range.SetWrapText(Asc.scope.scfWrap);
+          if (Asc.scope.scfHasIndent) { try { range.SetIndent(Asc.scope.scfIndent); } catch(e) {} }
+          if (Asc.scope.scfHasNumFmt) range.SetNumberFormat(Asc.scope.scfNumFmt);
+          if (Asc.scope.scfHasBorderTop || Asc.scope.scfHasBorderRight || Asc.scope.scfHasBorderBottom || Asc.scope.scfHasBorderLeft) {
+            // SetBorders(bordersIndex, lineStyle, oColor)：3 参都必填
+            // - bordersIndex: "Top"/"Right"/"Bottom"/"Left"/"InsideHorizontal"/...（BordersIndex 枚举）
+            // - lineStyle: "None"/"Thin"/"Medium"/"Thick"/"Dashed"/"Dotted"/"Double"/...（LineStyle 枚举，首字母大写）
+            // - oColor: ApiColor 对象
+            // 用户传小写（thin/medium/thick/none），内部映射到 LineStyle 大写
+            const lsMap = { "none":"None","thin":"Thin","medium":"Medium","thick":"Thick","dashed":"Dashed","dotted":"Dotted","double":"Double","hair":"Hair" };
+            const borderColor = Api.CreateColorFromRGB(0, 0, 0);
+            const applyBorder = function (idxName, val) {
+              if (val === undefined) return;
+              const ls = lsMap[String(val).toLowerCase()] || "None";
+              try { range.SetBorders(idxName, ls, borderColor); } catch(e) {}
+            };
+            if (Asc.scope.scfHasBorderTop) applyBorder("Top", Asc.scope.scfBorderTop);
+            if (Asc.scope.scfHasBorderRight) applyBorder("Right", Asc.scope.scfBorderRight);
+            if (Asc.scope.scfHasBorderBottom) applyBorder("Bottom", Asc.scope.scfBorderBottom);
+            if (Asc.scope.scfHasBorderLeft) applyBorder("Left", Asc.scope.scfBorderLeft);
+          }
+          return { ok: true, address: Asc.scope.scfAddr };
+        } catch (e) {
+          return { error: String(e) };
+        }
+      }, true);
+    },
+
+    get_cell_format: async (params) => {
+      if (!params || !params.address) return { error: "missing address" };
+      return runCommand({ gcfAddr: params.address }, function () {
+        try {
+          const sheet = Api.GetActiveSheet();
+          const range = sheet.GetRange(Asc.scope.gcfAddr);
+          if (!range) return { error: "invalid range: " + Asc.scope.gcfAddr };
+          const result = { address: Asc.scope.gcfAddr };
+          // ApiRange 上只有 SetBold/SetItalic/SetFontName/SetFontSize 等 Set 方法，
+          // 没有 GetBold/GetItalic 等对应 Get 方法。读字体属性必须通过：
+          //   range.GetCharacters(1, 1000).GetFont() 拿 ApiFont (内部 T 类)，
+          //   ApiFont 有 GetBold/GetItalic/GetSize/GetName/GetColor/GetStrikethrough/GetUnderline
+          // (sdkjs cell/sdk-all.js line 18743-18744 定义)
+          let font = null;
+          try {
+            font = range.GetCharacters(1, 1000).GetFont();
+          } catch (e1) {}
+          if (font) {
+            try { result.bold = font.GetBold(); } catch(e) {}
+            try { result.italic = font.GetItalic(); } catch(e) {}
+            try { result.strikeout = font.GetStrikethrough(); } catch(e) {}
+            try { result.underline = font.GetUnderline(); } catch(e) {}
+            try { result.font_size = font.GetSize(); } catch(e) {}
+            try { result.font_name = font.GetName(); } catch(e) {}
+            // ApiColor 在 cell SDK 里只有 GetRGB() 返回 number ((r<<16)|(g<<8)|b)，没有 GetHex/GetRGBA
+            // (sdkjs cell/sdk-all.js line 18291 实际只有 GetRGB/GetClassType 等少数 method)
+            try {
+              const fc = font.GetColor();
+              if (fc && typeof fc !== "string") {
+                try {
+                  const rgb = fc.GetRGB();
+                  if (typeof rgb === "number") {
+                    result.color = [(rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255];
+                  }
+                } catch (e2) {}
+              }
+            } catch(e) {}
+          }
+          // ApiRange 直接有的 GetXxx（line 18724-18729 列表）
+          // GetFillColor 返回 ApiColor 或字符串 "No Fill"
+          try {
+            const fillC = range.GetFillColor();
+            if (fillC) {
+              if (typeof fillC === "string") {
+                result.fill_color = fillC;  // "No Fill" 或其他字符串
+              } else {
+                try {
+                  const rgb = fillC.GetRGB();
+                  if (typeof rgb === "number") {
+                    result.fill_color = [(rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255];
+                  }
+                } catch (e2) {}
+              }
+            }
+          } catch(e) {}
+          try { result.wrap_text = range.GetWrapText(); } catch(e) {}
+          try { result.number_format = range.GetNumberFormat(); } catch(e) {}
+          // align_horizontal / align_vertical：OnlyOffice ApiRange 没有 GetAlignHorizontal/GetAlignVertical，
+          // ApiCharacters 也没有。CellXfs (Da) 内部类有 asc_getHorAlign 但未暴露为公共 API。
+          // 这两个字段保持 undefined 表示 OnlyOffice 当前版本无法读取。
+          return result;
+        } catch (e) {
+          return { error: String(e) };
+        }
+      });
+    },
+
+    copy_cell_format: async (params) => {
+      if (!params || !params.src || !params.dst) return { error: "missing src or dst" };
+      return runCommand({ ccfSrc: params.src, ccfDst: params.dst }, function () {
+        try {
+          const sheet = Api.GetActiveSheet();
+          const src = sheet.GetRange(Asc.scope.ccfSrc);
+          const dst = sheet.GetRange(Asc.scope.ccfDst);
+          if (!src) return { error: "invalid src range" };
+          if (!dst) return { error: "invalid dst range" };
+          try { dst.SetBold(src.GetBold()); } catch(e) {}
+          try { dst.SetItalic(src.GetItalic()); } catch(e) {}
+          try { dst.SetUnderline(src.GetUnderline()); } catch(e) {}
+          try { dst.SetStrikeout(src.GetStrikeout()); } catch(e) {}
+          try { dst.SetFontSize(src.GetFontSize()); } catch(e) {}
+          try { dst.SetFontName(src.GetFontName()); } catch(e) {}
+          try { const fc = src.GetFontColor(); if (fc && typeof fc !== "string") dst.SetFontColor(fc); } catch(e) {}
+          try { const fillC = src.GetFillColor(); if (fillC && typeof fillC !== "string") dst.SetFillColor(fillC); } catch(e) {}
+          try { dst.SetAlignHorizontal(src.GetAlignHorizontal()); } catch(e) {}
+          try { dst.SetAlignVertical(src.GetAlignVertical()); } catch(e) {}
+          try { dst.SetWrapText(src.GetWrapText()); } catch(e) {}
+          try { dst.SetNumberFormat(src.GetNumberFormat()); } catch(e) {}
+          return { ok: true, src: Asc.scope.ccfSrc, dst: Asc.scope.ccfDst };
+        } catch (e) {
+          return { error: String(e) };
+        }
+      }, true);
+    },
+
+    clear_cell_format: async (params) => {
+      if (!params || !params.address) return { error: "missing address" };
+      return runCommand({ clcfAddr: params.address }, function () {
+        try {
+          const sheet = Api.GetActiveSheet();
+          const range = sheet.GetRange(Asc.scope.clcfAddr);
+          if (!range) return { error: "invalid range: " + Asc.scope.clcfAddr };
+          try { range.SetBold(false); } catch(e) {}
+          try { range.SetItalic(false); } catch(e) {}
+          try { range.SetUnderline("none"); } catch(e) {}
+          try { range.SetStrikeout(false); } catch(e) {}
+          // SetFillColor 清掉填充：用 "No Fill" 字符串（SDK 接受）或 null（包装对象也支持）
+          try { range.SetFillColor("No Fill"); } catch(e) {}
+          try { range.SetAlignHorizontal("left"); } catch(e) {}
+          try { range.SetAlignVertical("center"); } catch(e) {}
+          try { range.SetWrapText(false); } catch(e) {}
+          try { range.SetNumberFormat("General"); } catch(e) {}
+          // SetBorders 3 参都用 LineStyle="None" 清边框（统一 API）
+          const clearColor = Api.CreateColorFromRGB(0, 0, 0);
+          try { range.SetBorders("Top", "None", clearColor); } catch(e) {}
+          try { range.SetBorders("Right", "None", clearColor); } catch(e) {}
+          try { range.SetBorders("Bottom", "None", clearColor); } catch(e) {}
+          try { range.SetBorders("Left", "None", clearColor); } catch(e) {}
+          return { ok: true, address: Asc.scope.clcfAddr };
+        } catch (e) {
+          return { error: String(e) };
+        }
+      }, true);
+    },
+
+    // ========== Excel 列宽行高 ==========
+    set_column_width: async (params) => {
+      if (!params || !params.col_letter) return { error: "missing col_letter" };
+      if (params.width === undefined) return { error: "missing width" };
+      let colIdx = 0;
+      const cs = params.col_letter.toUpperCase();
+      for (let i = 0; i < cs.length; i++) colIdx = colIdx * 26 + (cs.charCodeAt(i) - 64);
+      colIdx -= 1;
+      return runCommand({ scwCol: colIdx, scwWidth: parseFloat(params.width) }, function () {
+        try {
+          const sheet = Api.GetActiveSheet();
+          const colRange = sheet.GetRangeByNumber(0, Asc.scope.scwCol);
+          if (!colRange) return { error: "invalid column" };
+          colRange.SetColumnWidth(Asc.scope.scwWidth);
+          return { ok: true, col_index: Asc.scope.scwCol, width: Asc.scope.scwWidth };
+        } catch (e) {
+          return { error: String(e) };
+        }
+      }, true);
+    },
+
+    get_column_width: async (params) => {
+      if (!params || !params.col_letter) return { error: "missing col_letter" };
+      let colIdx = 0;
+      const cs = params.col_letter.toUpperCase();
+      for (let i = 0; i < cs.length; i++) colIdx = colIdx * 26 + (cs.charCodeAt(i) - 64);
+      colIdx -= 1;
+      return runCommand({ gcwCol: colIdx }, function () {
+        try {
+          const sheet = Api.GetActiveSheet();
+          const colRange = sheet.GetRangeByNumber(0, Asc.scope.gcwCol);
+          if (!colRange) return { error: "invalid column" };
+          const w = colRange.GetColumnWidth();
+          return { col_index: Asc.scope.gcwCol, width: w };
+        } catch (e) {
+          return { error: String(e) };
+        }
+      });
+    },
+
+    set_row_height: async (params) => {
+      if (params.row === undefined) return { error: "missing row (1-based)" };
+      if (params.height === undefined) return { error: "missing height" };
+      return runCommand({ srhRow: parseInt(params.row, 10) - 1, srhHeight: parseFloat(params.height) }, function () {
+        try {
+          const sheet = Api.GetActiveSheet();
+          const rowRange = sheet.GetRangeByNumber(Asc.scope.srhRow, 0);
+          if (!rowRange) return { error: "invalid row" };
+          try { rowRange.SetRowHeight(Asc.scope.srhHeight); } catch(e2) { return { error: "SetRowHeight failed: " + String(e2) }; }
+          return { ok: true, row_index: Asc.scope.srhRow, height: Asc.scope.srhHeight };
+        } catch (e) {
+          return { error: String(e) };
+        }
+      }, true);
+    },
+
+    get_row_height: async (params) => {
+      if (params.row === undefined) return { error: "missing row" };
+      return runCommand({ grhRow: parseInt(params.row, 10) - 1 }, function () {
+        try {
+          const sheet = Api.GetActiveSheet();
+          const rowRange = sheet.GetRangeByNumber(Asc.scope.grhRow, 0);
+          if (!rowRange) return { error: "invalid row" };
+          const h = rowRange.GetRowHeight();
+          return { row_index: Asc.scope.grhRow, height: h };
+        } catch (e) {
+          return { error: String(e) };
+        }
+      });
+    },
+
+    auto_fit_column: async (params) => {
+      if (!params || !params.col_letter) return { error: "missing col_letter" };
+      let colIdx = 0;
+      const cs = params.col_letter.toUpperCase();
+      for (let i = 0; i < cs.length; i++) colIdx = colIdx * 26 + (cs.charCodeAt(i) - 64);
+      colIdx -= 1;
+      return runCommand({ afcCol: colIdx }, function () {
+        try {
+          const sheet = Api.GetActiveSheet();
+          const usedRange = sheet.GetUsedRange();
+          if (!usedRange) return { ok: false, note: "no data to fit" };
+          const totalRows = usedRange.GetRowsCount();
+          let maxLen = 0;
+          for (let r = 0; r < totalRows; r++) {
+            const cell = sheet.GetRangeByNumber(r, Asc.scope.afcCol);
+            const v = cell ? cell.GetValue() : "";
+            const s = String(v);
+            if (s.length > maxLen) maxLen = s.length;
+          }
+          const width = Math.max(8, Math.min(60, maxLen * 1.5 + 2));
+          const colRange = sheet.GetRangeByNumber(0, Asc.scope.afcCol);
+          if (colRange) colRange.SetColumnWidth(width);
+          return { ok: true, col_index: Asc.scope.afcCol, width: width, max_len: maxLen };
+        } catch (e) {
+          return { error: String(e) };
+        }
+      }, true);
+    },
+
+    auto_fit_all_columns: async () => {
+      return runCommand({}, function () {
+        try {
+          const sheet = Api.GetActiveSheet();
+          const usedRange = sheet.GetUsedRange();
+          if (!usedRange) return { ok: false, note: "no data" };
+          const totalRows = usedRange.GetRowsCount();
+          const totalCols = usedRange.GetColumnsCount();
+          const widths = [];
+          for (let c = 0; c < totalCols; c++) {
+            let maxLen = 0;
+            for (let r = 0; r < totalRows; r++) {
+              const cell = sheet.GetRangeByNumber(r, c);
+              const v = cell ? cell.GetValue() : "";
+              const s = String(v);
+              if (s.length > maxLen) maxLen = s.length;
+            }
+            const width = Math.max(8, Math.min(60, maxLen * 1.5 + 2));
+            const colRange = sheet.GetRangeByNumber(0, c);
+            if (colRange) colRange.SetColumnWidth(width);
+            widths.push(width);
+          }
+          return { ok: true, cols: totalCols, widths: widths };
+        } catch (e) {
+          return { error: String(e) };
+        }
+      }, true);
+    },
+
+    // ========== Excel 合并单元格 ==========
+    merge_cells: async (params) => {
+      if (!params || !params.range) return { error: "missing range (e.g. 'A1:K1')" };
+      return runCommand({ mcRange: params.range }, function () {
+        try {
+          const sheet = Api.GetActiveSheet();
+          const range = sheet.GetRange(Asc.scope.mcRange);
+          if (!range) return { error: "invalid range: " + Asc.scope.mcRange };
+          range.Merge(false);
+          return { ok: true, range: Asc.scope.mcRange };
+        } catch (e) {
+          return { error: String(e) };
+        }
+      }, true);
+    },
+
+    unmerge_cells: async (params) => {
+      if (!params || !params.range) return { error: "missing range" };
+      return runCommand({ umcRange: params.range }, function () {
+        try {
+          const sheet = Api.GetActiveSheet();
+          const range = sheet.GetRange(Asc.scope.umcRange);
+          if (!range) return { error: "invalid range: " + Asc.scope.umcRange };
+          range.UnMerge();
+          return { ok: true, range: Asc.scope.umcRange };
+        } catch (e) {
+          return { error: String(e) };
+        }
+      }, true);
+    },
+
+    get_merged_cells: async () => {
+      return runCommand({}, function () {
+        try {
+          const sheet = Api.GetActiveSheet();
+          const used = sheet.GetUsedRange();
+          if (!used) return { count: 0, merged: [] };
+          const rows = used.GetRowsCount();
+          const cols = used.GetColumnsCount();
+          const seen = {};
+          const merged = [];
+          // ApiRange.MergeArea 是 property：返回 cell 所属合并区域的 ApiRange。
+          // - cell 在合并区域内（左上或非左上）：MergeArea 是整个合并区域（地址带 ":"）
+          // - cell 不在合并区域：MergeArea 是 cell 自己（地址无 ":"）
+          // 用 mergeAddr.includes(":") + seen 去重，得到所有合并区域
+          for (let r = 0; r < rows; r++) {
+            for (let c = 0; c < cols; c++) {
+              const cell = sheet.GetRangeByNumber(r, c);
+              if (!cell) continue;
+              let mergeAddr = null;
+              try {
+                const m = cell.MergeArea;
+                if (m && m.GetAddress) {
+                  mergeAddr = m.GetAddress();
+                }
+              } catch (e) {}
+              if (mergeAddr && mergeAddr.indexOf(":") >= 0 && !seen[mergeAddr]) {
+                seen[mergeAddr] = true;
+                merged.push(mergeAddr);
+              }
+            }
+          }
+          return { count: merged.length, merged: merged };
+        } catch (e) {
+          return { error: String(e) };
+        }
+      });
+    },
+
+    // ========== Excel 行列结构 ==========
+    insert_rows: async (params) => {
+      if (params.row === undefined) return { error: "missing row (1-based, insert before this row)" };
+      const count = params.count !== undefined ? parseInt(params.count, 10) : 1;
+      return runCommand({ irRow: parseInt(params.row, 10) - 1, irCount: count }, function () {
+        try {
+          const sheet = Api.GetActiveSheet();
+          var irStart = Asc.scope.irRow + 1;
+          var irEnd = irStart + Asc.scope.irCount - 1;
+          var irRange = sheet.GetRange(irStart + ":" + irEnd);
+          irRange.Insert();
+          return { ok: true, row: Asc.scope.irRow + 1, count: Asc.scope.irCount };
+        } catch (e) {
+          return { error: String(e) };
+        }
+      }, true);
+    },
+
+    delete_rows: async (params) => {
+      if (params.row === undefined) return { error: "missing row (1-based)" };
+      const count = params.count !== undefined ? parseInt(params.count, 10) : 1;
+      return runCommand({ drRow: parseInt(params.row, 10) - 1, drCount: count }, function () {
+        try {
+          const sheet = Api.GetActiveSheet();
+          var drStart = Asc.scope.drRow + 1;
+          var drEnd = drStart + Asc.scope.drCount - 1;
+          var drRange = sheet.GetRange(drStart + ":" + drEnd);
+          drRange.Delete();
+          return { ok: true, row: Asc.scope.drRow + 1, count: Asc.scope.drCount };
+        } catch (e) {
+          return { error: String(e) };
+        }
+      }, true);
+    },
+
+    insert_columns: async (params) => {
+      if (!params.col) return { error: "missing col (letter or 1-based index)" };
+      let colIdx;
+      if (typeof params.col === "string") {
+        colIdx = 0;
+        const cs = params.col.toUpperCase();
+        for (let i = 0; i < cs.length; i++) colIdx = colIdx * 26 + (cs.charCodeAt(i) - 64);
+        colIdx -= 1;
+      } else {
+        colIdx = parseInt(params.col, 10) - 1;
+      }
+      const count = params.count !== undefined ? parseInt(params.count, 10) : 1;
+      return runCommand({ icCol: colIdx, icCount: count }, function () {
+        try {
+          const sheet = Api.GetActiveSheet();
+          var icColLetter = (function(n){var s="";while(n>0){var r=(n-1)%26;s=String.fromCharCode(65+r)+s;n=Math.floor((n-1)/26);}return s;})(Asc.scope.icCol + 1);
+          var icEndCol = (function(n){var s="";while(n>0){var r=(n-1)%26;s=String.fromCharCode(65+r)+s;n=Math.floor((n-1)/26);}return s;})(Asc.scope.icCol + Asc.scope.icCount);
+          var icRange = sheet.GetRange(icColLetter + ":" + icEndCol);
+          icRange.Insert();
+          return { ok: true, col: Asc.scope.icCol + 1, count: Asc.scope.icCount };
+        } catch (e) {
+          return { error: String(e) };
+        }
+      }, true);
+    },
+
+    delete_columns: async (params) => {
+      if (!params.col) return { error: "missing col (letter or 1-based index)" };
+      let colIdx;
+      if (typeof params.col === "string") {
+        colIdx = 0;
+        const cs = params.col.toUpperCase();
+        for (let i = 0; i < cs.length; i++) colIdx = colIdx * 26 + (cs.charCodeAt(i) - 64);
+        colIdx -= 1;
+      } else {
+        colIdx = parseInt(params.col, 10) - 1;
+      }
+      const count = params.count !== undefined ? parseInt(params.count, 10) : 1;
+      return runCommand({ dcCol: colIdx, dcCount: count }, function () {
+        try {
+          const sheet = Api.GetActiveSheet();
+          var dcColLetter = (function(n){var s="";while(n>0){var r=(n-1)%26;s=String.fromCharCode(65+r)+s;n=Math.floor((n-1)/26);}return s;})(Asc.scope.dcCol + 1);
+          var dcEndCol = (function(n){var s="";while(n>0){var r=(n-1)%26;s=String.fromCharCode(65+r)+s;n=Math.floor((n-1)/26);}return s;})(Asc.scope.dcCol + Asc.scope.dcCount);
+          var dcRange = sheet.GetRange(dcColLetter + ":" + dcEndCol);
+          dcRange.Delete();
+          return { ok: true, col: Asc.scope.dcCol + 1, count: Asc.scope.dcCount };
+        } catch (e) {
+          return { error: String(e) };
+        }
+      }, true);
+    },
+
     // ========== PPT（slide 编辑器）==========
     get_slides: async () => {
       return runCommand({}, function () {
@@ -1363,7 +1881,7 @@
         ssBold: bold,
         ssFontName: fontName
       }, function () {
-        const buildColor = (r, g, b, a) => (a < 255 ? Api.RGBA(r, g, b, a) : Api.CreateRGBColor(r, g, b));
+        const buildColor = (r, g, b, a) => (a < 255 ? Api.RGBA(r, g, b, a) : Api.CreateColorFromRGB(r, g, b));
         try {
           const pres = Api.GetPresentation();
           const slide = pres.GetSlideByIndex(Asc.scope.ssSlide);
@@ -1413,8 +1931,8 @@
           const slide = Api.CreateSlide();
           pres.AddSlide(slide);
           const fontColor = Asc.scope.asTextColor === "white"
-            ? Api.CreateRGBColor(255, 255, 255)
-            : Api.CreateRGBColor(0, 0, 0);
+            ? Api.CreateColorFromRGB(255, 255, 255)
+            : Api.CreateColorFromRGB(0, 0, 0);
           const noFill = Api.CreateNoFill();
           const stroke = Api.CreateStroke(0, Api.CreateNoFill());
 
@@ -1482,7 +2000,7 @@
         sbR: fc ? fc.r : 0, sbG: fc ? fc.g : 0, sbB: fc ? fc.b : 0, sbA: fc ? fc.a : 255,
         sbR2: fc2 ? fc2.r : 255, sbG2: fc2 ? fc2.g : 255, sbB2: fc2 ? fc2.b : 255, sbA2: fc2 ? fc2.a : 255
       }, function () {
-        const buildColor = (r, g, b, a) => (a < 255 ? Api.RGBA(r, g, b, a) : Api.CreateRGBColor(r, g, b));
+        const buildColor = (r, g, b, a) => (a < 255 ? Api.RGBA(r, g, b, a) : Api.CreateColorFromRGB(r, g, b));
         try {
           const pres = Api.GetPresentation();
           const count = pres.GetSlidesCount();
@@ -1683,7 +2201,7 @@
         shFontName: fontName, shZOrder: params.z_order || "front"
         // editorType 不用传 -- init 时已常驻 Asc.scope.editorType
       }, function () {
-        const buildColor = (r, g, b, a) => (a < 255 ? Api.RGBA(r, g, b, a) : Api.CreateRGBColor(r, g, b));
+        const buildColor = (r, g, b, a) => (a < 255 ? Api.RGBA(r, g, b, a) : Api.CreateColorFromRGB(r, g, b));
         try {
           if (Asc.scope.editorType !== "slide") {
             return { error: "add_shape only supported in slide editor" };

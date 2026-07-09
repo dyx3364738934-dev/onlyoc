@@ -23,13 +23,13 @@ server = Server("onlyoc")
 
 # onlyoc_call 的 description --精简版（完整命令文档在 onlyoc skill 里，懒加载省 ~2000 token/轮）
 TOOLS_DOC = """
-OnlyOffice 文档控制桥。41 命令实时读写 Word/Excel/PPT/PDF 文档。
+OnlyOffice 文档控制桥。58 命令实时读写 Word/Excel/PPT/PDF 文档。
 与 python 文档库（python-docx/python-pptx/openpyxl/PyMuPDF）互补：onlyoc 适合实时协同（用户在 OnlyOffice 编辑时 AI 介入），python 适合创建/批量/读取。详见 onlyoc skill。
 调用：onlyoc_call(tool=<命令名>, params={...}, doc_id=<可选>)。不传 doc_id 默认操作最近活跃文档；多文档先调 list_docs 查看。
 完整命令列表与参数说明：加载 onlyoc skill（skill 工具，name="onlyoc"）。
 """
 
-# 41 个子工具名（枚举值）
+# 58 个子工具名（枚举值）
 SUB_TOOLS = [
     "list_docs", "get_style_presets",
     "ping", "get_doc_info", "get_full_text", "get_structure",
@@ -39,6 +39,11 @@ SUB_TOOLS = [
     "get_tables", "get_table_data", "insert_table", "update_cell",
     "add_table_row", "add_table_column", "delete_table_row", "delete_table_column",
     "get_sheets", "get_range", "set_range", "get_used_range",
+    "set_cell_format", "get_cell_format", "copy_cell_format", "clear_cell_format",
+    "set_column_width", "get_column_width", "set_row_height", "get_row_height",
+    "auto_fit_column", "auto_fit_all_columns",
+    "merge_cells", "unmerge_cells", "get_merged_cells",
+    "insert_rows", "delete_rows", "insert_columns", "delete_columns",
     "get_slides", "get_slide_content", "set_slide_text", "add_slide", "delete_slide", "reorder_slides", "set_slide_background", "set_slide_transition", "add_shape",
     "insert_image_from_url",
     "add_pdf_image", "add_pdf_shape", "add_pdf_text"
