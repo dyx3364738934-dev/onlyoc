@@ -993,10 +993,16 @@
       if (!params || params.slide_index === undefined || params.shape_index === undefined || params.text === undefined) {
         return { error: "missing slide_index/shape_index/text" };
       }
+      const textColor = params.text_color || "black";
+      const fontSize = params.font_size ? parseInt(params.font_size, 10) : 0;
+      const bold = params.bold === true;
       return runCommand({
         ssSlide: parseInt(params.slide_index, 10),
         ssShape: parseInt(params.shape_index, 10),
-        ssText: params.text
+        ssText: params.text,
+        ssTextColor: textColor,
+        ssFontSize: fontSize,
+        ssBold: bold
       }, function () {
         try {
           const pres = Api.GetPresentation();
@@ -1008,16 +1014,23 @@
           const doc = shape.GetDocContent();
           if (!doc) return { error: "shape has no text content" };
           const paras = doc.GetAllParagraphs();
-          if (paras.length > 0) {
-            paras[0].RemoveAllElements();
-            paras[0].AddText(Asc.scope.ssText);
-            for (let i = 1; i < paras.length; i++) {
-              paras[i].RemoveAllElements();
+          const fontColor = Asc.scope.ssTextColor === "white"
+            ? Api.CreateRGBColor(255, 255, 255)
+            : Asc.scope.ssTextColor === "auto" ? Api.CreateRGBColor(0, 0, 0) : Api.CreateRGBColor(0, 0, 0);
+          const lines = String(Asc.scope.ssText).split("\n");
+          for (let li = 0; li < lines.length; li++) {
+            let para = paras[li];
+            if (!para) {
+              para = Api.CreateParagraph();
+              doc.Push(para);
             }
-          } else {
-            const para = Api.CreateParagraph();
-            para.AddText(Asc.scope.ssText);
-            doc.InsertContent([para]);
+            para.RemoveAllElements();
+            const run = Api.CreateRun();
+            run.SetColor(fontColor);
+            if (Asc.scope.ssFontSize > 0) run.SetFontSize(Asc.scope.ssFontSize);
+            if (Asc.scope.ssBold) run.SetBold(true);
+            run.AddText(lines[li]);
+            para.AddElement(run);
           }
           return { ok: true };
         } catch (e) {
@@ -1029,39 +1042,201 @@
     add_slide: async (params) => {
       const title = (params && params.title) || "";
       const text = (params && params.text) || "";
-      return runCommand({ asTitle: title, asText: text }, function () {
+      const textColor = (params && params.text_color) || "black";  // black/white
+      const titleSize = (params && params.title_size) ? parseInt(params.title_size, 10) : 44;
+      const textSize = (params && params.text_size) ? parseInt(params.text_size, 10) : 0;  // 0=自动
+      return runCommand({
+        asTitle: title, asText: text, asTextColor: textColor,
+        asTitleSize: titleSize, asTextSize: textSize
+      }, function () {
         try {
           const pres = Api.GetPresentation();
           const slide = Api.CreateSlide();
           pres.AddSlide(slide);
-          // 标题（用 shape 实现，ApiSlide 没有 AddTitle 方法）
+          const fontColor = Asc.scope.asTextColor === "white"
+            ? Api.CreateRGBColor(255, 255, 255)
+            : Api.CreateRGBColor(0, 0, 0);
+          const noFill = Api.CreateNoFill();
+          const stroke = Api.CreateStroke(0, Api.CreateNoFill());
+
+          // 标题
           if (Asc.scope.asTitle) {
             try {
-              const tFill = Api.CreateSolidFill(Api.CreateRGBColor(255, 255, 255));
-              const tStroke = Api.CreateStroke(0, Api.CreateSolidFill(Api.CreateRGBColor(255, 255, 255)));
-              const titleShape = Api.CreateShape("rect", 8000000, 1200000, tFill, tStroke);
-              titleShape.SetPosition(500000, 500000);
+              const titleShape = Api.CreateShape("rect", 10000000, 1200000, noFill, stroke);
+              titleShape.SetPosition(500000, 400000);
               slide.AddObject(titleShape);
               const titleDoc = titleShape.GetDocContent();
               const titlePara = titleDoc.GetElement(0);
               titlePara.RemoveAllElements();
-              titlePara.AddText(Asc.scope.asTitle);
+              const run = Api.CreateRun();
+              run.SetFontSize(Asc.scope.asTitleSize);
+              run.SetColor(fontColor);
+              run.SetBold(true);
+              run.AddText(Asc.scope.asTitle);
+              titlePara.AddElement(run);
             } catch (e) {}
           }
-          // 正文文本框
+          // 正文（长文本自动缩字号：>8 行用 16，>5 行用 18，否则 22）
           if (Asc.scope.asText) {
             try {
-              const fill = Api.CreateSolidFill(Api.CreateRGBColor(255, 255, 255));
-              const stroke = Api.CreateStroke(0, Api.CreateSolidFill(Api.CreateRGBColor(255, 255, 255)));
-              const shape = Api.CreateShape("rect", 6096000, 3810000, fill, stroke);
+              const lines = String(Asc.scope.asText).split("\n");
+              let fs = Asc.scope.asTextSize;
+              if (!fs) {
+                fs = lines.length > 8 ? 16 : (lines.length > 5 ? 18 : 22);
+              }
+              const shape = Api.CreateShape("rect", 11000000, 5500000, noFill, stroke);
+              shape.SetPosition(500000, 1800000);
               slide.AddObject(shape);
               const docContent = shape.GetDocContent();
-              const para = docContent.GetElement(0);
-              para.RemoveAllElements();
-              para.AddText(Asc.scope.asText);
+              for (let li = 0; li < lines.length; li++) {
+                const para = docContent.GetElement(li) || (function () {
+                  const p = Api.CreateParagraph();
+                  docContent.Push(p);
+                  return p;
+                })();
+                para.RemoveAllElements();
+                const run = Api.CreateRun();
+                run.SetFontSize(fs);
+                run.SetColor(fontColor);
+                run.AddText(lines[li]);
+                para.AddElement(run);
+              }
             } catch (e) {}
           }
           return { ok: true, slideIndex: pres.GetSlidesCount() - 1 };
+        } catch (e) {
+          return { error: String(e) };
+        }
+      });
+    },
+
+    set_slide_background: async (params) => {
+      const slideIdx = parseInt(params && params.slide_index !== undefined ? params.slide_index : -1, 10);
+      const type = (params && params.type) || "solid";  // solid/gradient
+      const color = params && params.color;             // [r,g,b] for solid
+      const color2 = params && params.color2;           // [r,g,b] for gradient end
+      return runCommand({
+        sbSlide: slideIdx,
+        sbType: type,
+        sbR: color ? parseInt(color[0], 10) : 0,
+        sbG: color ? parseInt(color[1], 10) : 0,
+        sbB: color ? parseInt(color[2], 10) : 0,
+        sbR2: color2 ? parseInt(color2[0], 10) : 255,
+        sbG2: color2 ? parseInt(color2[1], 10) : 255,
+        sbB2: color2 ? parseInt(color2[2], 10) : 255
+      }, function () {
+        try {
+          const pres = Api.GetPresentation();
+          const count = pres.GetSlidesCount();
+          const makeFill = function () {
+            if (Asc.scope.sbType === "gradient") {
+              const gs1 = Api.CreateGradientStop(Api.CreateRGBColor(Asc.scope.sbR, Asc.scope.sbG, Asc.scope.sbB), 0);
+              const gs2 = Api.CreateGradientStop(Api.CreateRGBColor(Asc.scope.sbR2, Asc.scope.sbG2, Asc.scope.sbB2), 100000);
+              return Api.CreateLinearGradientFill([gs1, gs2], 5400000);
+            }
+            return Api.CreateSolidFill(Api.CreateRGBColor(Asc.scope.sbR, Asc.scope.sbG, Asc.scope.sbB));
+          };
+          const applyOne = function (idx) {
+            const slide = pres.GetSlideByIndex(idx);
+            if (!slide) return false;
+            slide.SetBackground(makeFill());
+            return true;
+          };
+          if (Asc.scope.sbSlide === -1) {
+            let applied = 0;
+            for (let i = 0; i < count; i++) {
+              if (applyOne(i)) applied++;
+            }
+            return { ok: true, applied: applied, type: Asc.scope.sbType };
+          } else {
+            if (applyOne(Asc.scope.sbSlide)) {
+              return { ok: true, slideIndex: Asc.scope.sbSlide, type: Asc.scope.sbType };
+            }
+            return { error: "slide not found: " + Asc.scope.sbSlide };
+          }
+        } catch (e) {
+          return { error: String(e) };
+        }
+      });
+    },
+
+    set_slide_transition: async (params) => {
+      const slideIdx = parseInt(params && params.slide_index !== undefined ? params.slide_index : -1, 10);
+      const effect = (params && params.effect) || "effectRandom";
+      const speed = (params && params.speed) || "fast";
+      return runCommand({
+        stSlide: slideIdx,
+        stEffect: effect,
+        stSpeed: speed
+      }, function () {
+        try {
+          const pres = Api.GetPresentation();
+          const count = pres.GetSlidesCount();
+          // slide_index = -1 表示所有幻灯片
+          const applyOne = function (idx) {
+            const slide = pres.GetSlideByIndex(idx);
+            if (!slide) return false;
+            const trans = Api.CreateSlideShowTransition();
+            trans.SetEntryEffect(Asc.scope.stEffect);
+            trans.SetSpeed(Asc.scope.stSpeed);
+            trans.SetAdvanceOnClick(true);
+            slide.SetSlideShowTransition(trans);
+            return true;
+          };
+          if (Asc.scope.stSlide === -1) {
+            let applied = 0;
+            for (let i = 0; i < count; i++) {
+              if (applyOne(i)) applied++;
+            }
+            return { ok: true, applied: applied, effect: Asc.scope.stEffect, speed: Asc.scope.stSpeed };
+          } else {
+            if (applyOne(Asc.scope.stSlide)) {
+              return { ok: true, slideIndex: Asc.scope.stSlide, effect: Asc.scope.stEffect, speed: Asc.scope.stSpeed };
+            }
+            return { error: "slide not found: " + Asc.scope.stSlide };
+          }
+        } catch (e) {
+          return { error: String(e) };
+        }
+      });
+    },
+
+    delete_slide: async (params) => {
+      if (!params || params.slide_index === undefined) return { error: "missing slide_index" };
+      return runCommand({ dsSlide: parseInt(params.slide_index, 10) }, function () {
+        try {
+          const pres = Api.GetPresentation();
+          const count = pres.GetSlidesCount();
+          if (Asc.scope.dsSlide < 0 || Asc.scope.dsSlide >= count) {
+            return { error: "index out of range: " + Asc.scope.dsSlide + " (total " + count + ")" };
+          }
+          const slide = pres.GetSlideByIndex(Asc.scope.dsSlide);
+          if (!slide) return { error: "slide not found" };
+          slide.Delete();
+          return { ok: true, deleted: Asc.scope.dsSlide, remaining: pres.GetSlidesCount() };
+        } catch (e) {
+          return { error: String(e) };
+        }
+      });
+    },
+
+    reorder_slides: async (params) => {
+      if (!params || params.from === undefined || params.to === undefined) {
+        return { error: "missing from/to" };
+      }
+      return runCommand({
+        rsFrom: parseInt(params.from, 10),
+        rsTo: parseInt(params.to, 10)
+      }, function () {
+        try {
+          const pres = Api.GetPresentation();
+          const count = pres.GetSlidesCount();
+          if (Asc.scope.rsFrom < 0 || Asc.scope.rsFrom >= count) return { error: "from out of range" };
+          if (Asc.scope.rsTo < 0 || Asc.scope.rsTo >= count) return { error: "to out of range" };
+          const slide = pres.GetSlideByIndex(Asc.scope.rsFrom);
+          if (!slide) return { error: "slide not found" };
+          slide.MoveTo(Asc.scope.rsTo);
+          return { ok: true, from: Asc.scope.rsFrom, to: Asc.scope.rsTo, total: pres.GetSlidesCount() };
         } catch (e) {
           return { error: String(e) };
         }
@@ -1073,17 +1248,116 @@
       if (!params || !params.url) return { error: "missing url" };
       const width = parseInt(params.width || 200, 10);
       const height = parseInt(params.height || 150, 10);
+      const slideIdx = params.slide_index !== undefined ? parseInt(params.slide_index, 10) : -1;
+      const posX = params.x !== undefined ? parseInt(params.x, 10) : -1;  // EMU，-1=默认
+      const posY = params.y !== undefined ? parseInt(params.y, 10) : -1;
       return runCommand({
         imgUrl: params.url,
-        // OnlyOffice 用 EMU（English Metric Unit）：1 inch = 914400 EMU，96 px = 1 inch
         imgW: Math.round(width * 914400 / 96),
-        imgH: Math.round(height * 914400 / 96)
+        imgH: Math.round(height * 914400 / 96),
+        imgSlide: slideIdx,
+        imgX: posX,
+        imgY: posY,
+        editorType: Asc.scope.editorType
       }, function () {
         try {
           const image = Api.CreateImage(Asc.scope.imgUrl, Asc.scope.imgW, Asc.scope.imgH);
-          const doc = Api.GetDocument();
-          doc.InsertContent([image]);
-          return { ok: true };
+          if (Asc.scope.editorType === "slide") {
+            const pres = Api.GetPresentation();
+            const idx = Asc.scope.imgSlide >= 0 ? Asc.scope.imgSlide : (pres.GetSlidesCount() - 1);
+            const slide = pres.GetSlideByIndex(idx);
+            if (!slide) return { error: "slide not found: " + idx };
+            if (Asc.scope.imgX >= 0 && Asc.scope.imgY >= 0) {
+              image.SetPosition(Asc.scope.imgX, Asc.scope.imgY);
+            }
+            slide.AddObject(image);
+            return { ok: true, slideIndex: idx, width: Asc.scope.imgW, height: Asc.scope.imgH };
+          } else {
+            const doc = Api.GetDocument();
+            doc.InsertContent([image]);
+            return { ok: true };
+          }
+        } catch (e) {
+          return { error: String(e) };
+        }
+      });
+    },
+
+    add_shape: async (params) => {
+      // 自由布局形状：矩形/圆角矩形等，可定位置/尺寸/填充色/边框/文字
+      if (!params) return { error: "missing params" };
+      const shapeType = params.shape_type || "rect";
+      const slideIdx = params.slide_index !== undefined ? parseInt(params.slide_index, 10) : -1;
+      const width = params.width || 3000000;   // EMU，默认约 8cm
+      const height = params.height || 2000000;
+      const x = params.x || 500000;
+      const y = params.y || 500000;
+      const fillColor = params.fill_color || null;     // [r,g,b] 或 null=透明
+      const strokeColor = params.stroke_color || null;
+      const strokeW = params.stroke_width || 0;
+      const text = params.text || "";
+      const textColor = params.text_color || "black";
+      const fontSize = params.font_size ? parseInt(params.font_size, 10) : 18;
+      const bold = params.bold === true;
+      const align = params.align || "left";
+      return runCommand({
+        shType: shapeType, shSlide: slideIdx,
+        shW: parseInt(width, 10), shH: parseInt(height, 10),
+        shX: parseInt(x, 10), shY: parseInt(y, 10),
+        shFR: fillColor ? parseInt(fillColor[0], 10) : -1,
+        shFG: fillColor ? parseInt(fillColor[1], 10) : -1,
+        shFB: fillColor ? parseInt(fillColor[2], 10) : -1,
+        shSR: strokeColor ? parseInt(strokeColor[0], 10) : -1,
+        shSG: strokeColor ? parseInt(strokeColor[1], 10) : -1,
+        shSB: strokeColor ? parseInt(strokeColor[2], 10) : -1,
+        shSW: parseInt(strokeW, 10),
+        shText: text, shTextColor: textColor,
+        shFontSize: fontSize, shBold: bold, shAlign: align,
+        editorType: Asc.scope.editorType
+      }, function () {
+        try {
+          if (Asc.scope.editorType !== "slide") {
+            return { error: "add_shape only supported in slide editor" };
+          }
+          const pres = Api.GetPresentation();
+          const idx = Asc.scope.shSlide >= 0 ? Asc.scope.shSlide : (pres.GetSlidesCount() - 1);
+          const slide = pres.GetSlideByIndex(idx);
+          if (!slide) return { error: "slide not found: " + idx };
+          // 填充：有颜色用 SolidFill，无颜色用 NoFill
+          let fill;
+          if (Asc.scope.shFR >= 0) {
+            fill = Api.CreateSolidFill(Api.CreateRGBColor(Asc.scope.shFR, Asc.scope.shFG, Asc.scope.shFB));
+          } else {
+            fill = Api.CreateNoFill();
+          }
+          // 边框
+          let stroke;
+          if (Asc.scope.shSR >= 0) {
+            const strokeFill = Api.CreateSolidFill(Api.CreateRGBColor(Asc.scope.shSR, Asc.scope.shSG, Asc.scope.shSB));
+            stroke = Api.CreateStroke(Asc.scope.shSW, strokeFill);
+          } else {
+            stroke = Api.CreateStroke(0, Api.CreateNoFill());
+          }
+          const shape = Api.CreateShape(Asc.scope.shType, Asc.scope.shW, Asc.scope.shH, fill, stroke);
+          shape.SetPosition(Asc.scope.shX, Asc.scope.shY);
+          slide.AddObject(shape);
+          // 文字
+          if (Asc.scope.shText) {
+            const docContent = shape.GetDocContent();
+            const para = docContent.GetElement(0);
+            para.RemoveAllElements();
+            para.SetJc(Asc.scope.shAlign);
+            const run = Api.CreateRun();
+            const fontColor = Asc.scope.shTextColor === "white"
+              ? Api.CreateRGBColor(255, 255, 255)
+              : Api.CreateRGBColor(0, 0, 0);
+            run.SetColor(fontColor);
+            run.SetFontSize(Asc.scope.shFontSize);
+            if (Asc.scope.shBold) run.SetBold(true);
+            run.AddText(Asc.scope.shText);
+            para.AddElement(run);
+          }
+          return { ok: true, slideIndex: idx, shapeType: Asc.scope.shType };
         } catch (e) {
           return { error: String(e) };
         }
@@ -1120,11 +1394,16 @@
   const connect = () => {
     try {
       ws = new WebSocket(BRIDGE_URL);
-      ws.onopen = () => { setStatus(true); log("connected to " + BRIDGE_URL); };
-      ws.onclose = () => {
+      ws.onopen = () => {
+        setStatus(true);
+        log("connected to " + BRIDGE_URL);
+        // 发 hello：告诉 bridge 本插件的 editorType
+        ws.send(JSON.stringify({type: "hello", editorType: Asc.scope.editorType}));
+      };
+      ws.onclose = (e) => {
         setStatus(false);
-        log("disconnected, retry in 3s");
         _flushQueue("connection lost");
+        log("disconnected, retry in 3s");
         setTimeout(connect, 3000);
       };
       ws.onerror = () => { log("ws error"); };

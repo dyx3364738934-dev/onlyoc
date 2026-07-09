@@ -1,5 +1,6 @@
 # 运行时生成
 snapshot.json
+snapshot_doc_*.json
 bridge.log
 bridge.err
 *.log

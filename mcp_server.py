@@ -23,9 +23,15 @@ server = Server("onlyoc")
 
 # 29 个子工具的文档（只作 description 展示，不单独注册为 MCP 工具）
 TOOLS_DOC = """
-onlyoc - OnlyOffice 文档控制桥（1 个元工具包 31 个命令）
+onlyoc - OnlyOffice 文档控制桥（1 个元工具包 37 个命令，支持多文档）
 
-调用方式：onlyoc_call(tool=<命令名>, params={<该命令的参数>})
+调用方式：onlyoc_call(tool=<命令名>, params={<该命令的参数>}, doc_id=<可选文档标识>)
+  - 不传 doc_id 时默认操作最近活跃的文档
+  - 多文档并存时先调 list_docs 看有哪些，再指定 doc_id 操作
+
+=== 多文档 ===
+list_docs() - 列出所有连接的文档。返回 {count, docs:[{doc_id, editor_type, active, text_len}], active}
+  多个 OnlyOffice 文档同时开 onlyoc 插件时，每个文档独立连接、独立 watcher、独立事件队列。
 
 === 基础 ===
 ping() - 验证桥+插件+OnlyOffice 连接是否活着，返回 {ok, msg, time}
@@ -69,15 +75,21 @@ get_used_range() - 读活动表已用区域全部单元格
 === PPT ===
 get_slides() - 列出所有幻灯片及 shapes 预览
 get_slide_content(slide_index) - 读幻灯片所有 shape 的文本
-set_slide_text(slide_index, shape_index, text) - 改 shape 文本
-add_slide(title?, text?) - 末尾加幻灯片
+set_slide_text(slide_index, shape_index, text, text_color?, font_size?, bold?) - 改 shape 文本。text_color: black/white
+add_slide(title?, text?, text_color="black", title_size=44, text_size=0) - 末尾加幻灯片。text_size=0 自动按行数缩字号
+delete_slide(slide_index) - 删除指定幻灯片
+reorder_slides(from, to) - 移动幻灯片位置
+set_slide_background(slide_index=-1, type="solid"/"gradient", color=[r,g,b], color2?) - 设背景。slide_index=-1 全部
+set_slide_transition(slide_index=-1, effect="effectRandom", speed="fast") - 设转场效果。slide_index=-1 表示所有幻灯片
+add_shape(slide_index=-1, shape_type="rect", width, height, x, y, fill_color?, stroke_color?, stroke_width=0, text?, text_color="black", font_size=18, bold=false, align="left") - PPT 自由布局形状（矩形/色块/文本框），可定位置尺寸填充色文字。坐标单位 EMU
 
 === 图片 ===
-insert_image_from_url(url, width=200, height=150) - 从 URL 下载图片插入文档（像素）
+insert_image_from_url(url, width=200, height=150, slide_index=-1, x?, y?) - 从 URL 下载图片插入文档（像素）。PPT 支持 slide_index 定位 + x/y(EMU) 定位
 """
 
-# 31 个子工具名（枚举值）
+# 37 个子工具名（枚举值）
 SUB_TOOLS = [
+    "list_docs",
     "ping", "get_doc_info", "get_full_text", "get_structure",
     "get_context", "ack_events",
     "insert_text", "insert_paragraph_at", "search_text", "replace_text",
@@ -85,7 +97,7 @@ SUB_TOOLS = [
     "get_tables", "get_table_data", "insert_table", "update_cell",
     "add_table_row", "add_table_column", "delete_table_row", "delete_table_column",
     "get_sheets", "get_range", "set_range", "get_used_range",
-    "get_slides", "get_slide_content", "set_slide_text", "add_slide",
+    "get_slides", "get_slide_content", "set_slide_text", "add_slide", "delete_slide", "reorder_slides", "set_slide_background", "set_slide_transition", "add_shape",
     "insert_image_from_url"
 ]
 
@@ -105,6 +117,10 @@ TOOLS = [
                     "type": "object",
                     "description": "子工具的参数对象。无参工具传 {}。具体参数见 description。",
                     "additionalProperties": True
+                },
+                "doc_id": {
+                    "type": "string",
+                    "description": "可选。目标文档标识（多文档并存时用）。不传则默认操作最近活跃文档。先调 list_docs 查看可用 doc_id。"
                 }
             },
             "required": ["tool"],
@@ -128,6 +144,7 @@ async def call_tool(name: str, arguments: dict):
 
     tool = arguments.get("tool")
     params = arguments.get("params", {}) or {}
+    doc_id = arguments.get("doc_id")  # 可选
 
     if tool not in SUB_TOOLS:
         return [TextContent(type="text", text=json.dumps(
@@ -135,6 +152,8 @@ async def call_tool(name: str, arguments: dict):
             ensure_ascii=False))]
 
     payload = {"tool": tool, "params": params}
+    if doc_id:
+        payload["doc_id"] = doc_id
     try:
         async with httpx.AsyncClient(timeout=BRIDGE_TIMEOUT) as client:
             r = await client.post(BRIDGE_URL, json=payload)

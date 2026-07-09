@@ -18,11 +18,13 @@ import subprocess
 import websockets
 from aiohttp import web
 
-from rules import rules
+from rules import Rules, get_rules, remove_rules, _rules_registry
 
-# 当前连接的插件
-plugin_ws = None
-# id -> future
+# 多文档连接池：{conn_id: {"ws": ws, "editor_type": et, "connected_at": ts, "last_active": ts}}
+plugins = {}
+_conn_counter = 0
+_active_conn_id = None   # AI 未指定 doc_id 时默认操作的目标
+# id -> future（含 conn_id 路由信息）
 pending = {}
 loop = None
 
@@ -31,13 +33,6 @@ WATCHER_INTERVAL = 8       # poll 间隔（秒）
 WATCHER_STABLE_TIME = 12   # 变化稳定判定时间（秒），到时认为用户停笔
 WATCHER_COOLDOWN = 90      # 通知后冷却（秒）
 WATCHER_ENABLED = os.environ.get("AI_BRIDGE_WATCHER", "1") == "1"
-
-# watcher 运行状态（不含文档内容--文档状态单一真值源在 rules.doc_state）
-watcher_runtime = {
-    "last_stable_hash": None,
-    "last_stable_len": 0,
-    "last_notify_time": 0,
-}
 
 
 def send_toast(title, msg):
@@ -53,16 +48,17 @@ def send_toast(title, msg):
         print("[watcher] toast failed:", e)
 
 
-async def _watcher_send(tool, params, timeout=8):
-    """watcher 用的轻量发送（直接发 ws，不经过 HTTP）"""
-    global plugin_ws
-    if not plugin_ws:
+async def _watcher_send(conn_id, tool, params, timeout=8):
+    """watcher 用的轻量发送（指定文档 conn_id，直接发 ws）"""
+    info = plugins.get(conn_id)
+    if not info:
         return None
+    ws = info["ws"]
     cmd_id = "watcher_" + uuid.uuid4().hex
     fut = loop.create_future()
-    pending[cmd_id] = fut
+    pending[cmd_id] = {"fut": fut, "conn_id": conn_id}
     try:
-        await plugin_ws.send(json.dumps({"id": cmd_id, "tool": tool, "params": params}))
+        await ws.send(json.dumps({"id": cmd_id, "tool": tool, "params": params}))
     except Exception:
         pending.pop(cmd_id, None)
         return None
@@ -73,13 +69,14 @@ async def _watcher_send(tool, params, timeout=8):
         return None
 
 
-def _send_plugin_log(msg, level="info"):
-    """让插件侧边栏显示日志"""
-    global plugin_ws
-    if not plugin_ws:
+def _send_plugin_log(conn_id, msg, level="info"):
+    """让指定文档的插件侧边栏显示日志"""
+    info = plugins.get(conn_id)
+    if not info:
         return
+    ws = info["ws"]
     try:
-        asyncio.ensure_future(plugin_ws.send(json.dumps({
+        asyncio.ensure_future(ws.send(json.dumps({
             "id": "log_" + uuid.uuid4().hex,
             "tool": "_log",
             "params": {"msg": msg, "level": level}
@@ -88,10 +85,11 @@ def _send_plugin_log(msg, level="info"):
         pass
 
 
-def _write_snapshot(text, editor_type):
-    """写文档快照到 snapshot.json，供 AI agent 读取分析"""
+def _write_snapshot(conn_id, text, editor_type):
+    """写文档快照到 snapshot_<conn_id>.json，供 AI agent 读取分析"""
     try:
         snapshot = {
+            "doc_id": conn_id,
             "timestamp": time.time(),
             "timestamp_str": time.strftime("%Y-%m-%d %H:%M:%S"),
             "editorType": editor_type,
@@ -99,7 +97,7 @@ def _write_snapshot(text, editor_type):
             "text": text,
             "hash": hashlib.md5(text.encode("utf-8")).hexdigest()
         }
-        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "snapshot.json")
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "snapshot_" + conn_id + ".json")
         with open(path, "w", encoding="utf-8") as f:
             json.dump(snapshot, f, ensure_ascii=False, indent=2)
     except Exception as e:
@@ -153,93 +151,98 @@ def _detect_patterns(text, delta):
     return suggestions
 
 
-def _analyze_change(text, editor_type=""):
+def _analyze_change(conn_id, text, editor_type=""):
     """分析文档变化，调用 rules 引擎记录事件 + 决定通知。
-    状态单一真值源在 rules.doc_state，本函数只负责通知逻辑。"""
+    每文档独立状态，通过 conn_id 路由。"""
+    r = get_rules(conn_id)
+    rt = r.watcher_runtime  # 每文档独立的 watcher 运行状态
     now = time.time()
-    keywords = rules.config.get("keywords", [])
+    keywords = r.config.get("keywords", [])
 
     # 关键词检测（立即触发，不用等稳定）
     for kw in keywords:
         if kw in text:
-            rules.record_event(
+            r.record_event(
                 "keyword",
                 '检测到关键词 "' + kw + '"',
                 suggestions=["在 opencode 里说\"处理文档\"我就来"],
             )
-            if now - watcher_runtime["last_notify_time"] > 30:
+            if now - rt["last_notify_time"] > 30:
                 msg = '检测到关键词 "' + kw + '"。在 opencode 里说"处理文档"我就来。'
                 send_toast("onlyoc · 关键词触发", msg)
-                _send_plugin_log(msg, "suggest")
-                watcher_runtime["last_notify_time"] = now
+                _send_plugin_log(conn_id, msg, "suggest")
+                rt["last_notify_time"] = now
             return
 
-    current_hash = rules.doc_state["hash"]
-    text_len = rules.doc_state["text_len"]
-    changing = rules.doc_state["changing"]
-    last_change = rules.doc_state["last_change_time"]
+    current_hash = r.doc_state["hash"]
+    text_len = r.doc_state["text_len"]
+    changing = r.doc_state["changing"]
+    last_change = r.doc_state["last_change_time"]
 
     # 首次初始化
-    if watcher_runtime["last_stable_hash"] is None:
-        watcher_runtime["last_stable_hash"] = current_hash
-        watcher_runtime["last_stable_len"] = text_len
+    if rt["last_stable_hash"] is None:
+        rt["last_stable_hash"] = current_hash
+        rt["last_stable_len"] = text_len
         return
 
     # rules 已经判了 changing，这里只在"刚进入稳定"时通知
-    if not changing and watcher_runtime["last_stable_hash"] != current_hash:
-        # 确认稳定窗口已过（rules 用 completion_idle_seconds，这里用 WATCHER_STABLE_TIME 双重确认）
+    if not changing and rt["last_stable_hash"] != current_hash:
         if now - last_change >= WATCHER_STABLE_TIME:
-            delta = text_len - watcher_runtime["last_stable_len"]
+            delta = text_len - rt["last_stable_len"]
             sign = "+" if delta >= 0 else ""
             suggestions = _detect_patterns(text, delta)
             event_type = "paste" if delta > 200 else ("delete" if delta < -50 else "edit")
-            rules.record_event(
+            r.record_event(
                 event_type,
                 "文档变化（" + sign + str(delta) + "字，共" + str(text_len) + "字）",
                 delta=delta,
                 suggestions=suggestions,
             )
-            if now - watcher_runtime["last_notify_time"] > WATCHER_COOLDOWN:
+            if now - rt["last_notify_time"] > WATCHER_COOLDOWN:
                 if suggestions:
                     msg = suggestions[0] + '。在 opencode 说"看看"我来处理。'
                     send_toast("onlyoc · 建议", msg)
-                    _send_plugin_log("【建议】" + msg, "suggest")
+                    _send_plugin_log(conn_id, "【建议】" + msg, "suggest")
                 else:
                     msg = '文档有变化（' + sign + str(delta) + '字，共' + str(text_len) + '字）。在 opencode 说"看看文档"我来分析。'
                     send_toast("onlyoc · 文档变化", msg)
-                    _send_plugin_log(msg, "suggest")
-                watcher_runtime["last_notify_time"] = now
-            watcher_runtime["last_stable_hash"] = current_hash
-            watcher_runtime["last_stable_len"] = text_len
+                    _send_plugin_log(conn_id, msg, "suggest")
+                rt["last_notify_time"] = now
+            rt["last_stable_hash"] = current_hash
+            rt["last_stable_len"] = text_len
 
 
-async def watcher_loop():
-    """后台监视文档变化"""
+async def watcher_loop_conn(conn_id):
+    """单个文档的监视协程"""
     await asyncio.sleep(5)
-    print("[watcher] started (interval={}s stable={}s cooldown={}s)".format(
-        WATCHER_INTERVAL, WATCHER_STABLE_TIME, WATCHER_COOLDOWN))
-    while True:
+    print("[watcher] started for " + conn_id)
+    while conn_id in plugins:
         try:
-            if plugin_ws is not None:
-                result = await _watcher_send("get_full_text", {}, timeout=8)
-                if result and "result" in result:
-                    text = result["result"].get("text", "")
-                    editor_type = result["result"].get("editorType", "")
-                    _write_snapshot(text, editor_type)
-                    # 更新 rules 状态（含段落 diff、活跃区域定位）
-                    rules.update_doc_state(editor_type, text)
-                    _analyze_change(text, editor_type)
+            result = await _watcher_send(conn_id, "get_full_text", {}, timeout=8)
+            if result and "result" in result:
+                text = result["result"].get("text", "")
+                editor_type = result["result"].get("editorType", "")
+                _write_snapshot(conn_id, text, editor_type)
+                r = get_rules(conn_id)
+                r.update_doc_state(editor_type, text)
+                _analyze_change(conn_id, text, editor_type)
         except Exception as e:
-            print("[watcher] error:", e)
+            print("[watcher] error " + conn_id + ":", e)
         await asyncio.sleep(WATCHER_INTERVAL)
+    print("[watcher] stopped for " + conn_id)
 
 
 # ===== 插件 WebSocket 处理 =====
 async def plugin_handler(websocket):
-    global plugin_ws
-    plugin_ws = websocket
-    print("[bridge] plugin connected")
-    _send_plugin_log("桥已连接" + ("，watcher 运行中" if WATCHER_ENABLED else ""))
+    global _conn_counter, _active_conn_id
+    _conn_counter += 1
+    conn_id = "doc_" + str(_conn_counter)
+    plugins[conn_id] = {"ws": websocket, "editor_type": "", "connected_at": time.time(), "last_active": time.time()}
+    _active_conn_id = conn_id   # 最新连接默认为活跃目标
+    print("[bridge] plugin connected: " + conn_id)
+    # 启动该文档的 watcher 协程
+    if WATCHER_ENABLED:
+        asyncio.ensure_future(watcher_loop_conn(conn_id))
     try:
         async for message in websocket:
             try:
@@ -247,30 +250,39 @@ async def plugin_handler(websocket):
             except json.JSONDecodeError:
                 continue
             cmd_id = msg.get("id")
+            # hello 消息：插件连上后报 editorType
+            if msg.get("type") == "hello":
+                et = msg.get("editorType", "")
+                if conn_id in plugins:
+                    plugins[conn_id]["editor_type"] = et
+                _send_plugin_log(conn_id, "桥已连接" + ("，watcher 运行中" if WATCHER_ENABLED else ""))
+                continue
             if cmd_id and cmd_id in pending:
-                fut = pending.pop(cmd_id)
+                entry = pending.pop(cmd_id)
+                fut = entry["fut"] if isinstance(entry, dict) else entry
                 if not fut.done():
                     fut.set_result(msg)
     except websockets.exceptions.ConnectionClosed:
         pass
     finally:
-        plugin_ws = None
-        for cmd_id, fut in list(pending.items()):
-            if not fut.done():
-                fut.set_result({"error": "plugin disconnected"})
-        pending.clear()
-        # 重置 watcher 运行状态 + rules 文档状态（断连后旧文档状态失效）
-        watcher_runtime["last_stable_hash"] = None
-        watcher_runtime["last_stable_len"] = 0
-        rules.doc_state["hash"] = ""
-        rules.doc_state["changing"] = False
-        rules.doc_state["last_change_time"] = 0
-        rules.active_region = None
-        print("[bridge] plugin disconnected")
+        # 清理该文档的连接 + 状态
+        plugins.pop(conn_id, None)
+        remove_rules(conn_id)
+        if _active_conn_id == conn_id:
+            # 活跃文档断开，切到其他还连着的
+            _active_conn_id = next(iter(plugins), None)
+        # 清理该文档的 pending
+        for cmd_id, entry in list(pending.items()):
+            e_conn = entry.get("conn_id") if isinstance(entry, dict) else None
+            if e_conn == conn_id:
+                fut = entry["fut"] if isinstance(entry, dict) else entry
+                if not fut.done():
+                    fut.set_result({"error": "plugin disconnected"})
+                pending.pop(cmd_id, None)
+        print("[bridge] plugin disconnected: " + conn_id)
 
 
 async def handle_execute(request):
-    global plugin_ws
     try:
         data = await request.json()
     except Exception:
@@ -280,28 +292,51 @@ async def handle_execute(request):
     if not tool:
         return web.json_response({"error": "missing tool"}, status=400)
 
-    # 本地路由：get_context / ack_events 走 rules，不转发插件
     params = data.get("params", {})
+    doc_id = data.get("doc_id") or _active_conn_id
+
+    # list_docs：列出所有连接的文档
+    if tool == "list_docs":
+        docs = []
+        for cid, info in plugins.items():
+            r = _rules_registry.get(cid)
+            docs.append({
+                "doc_id": cid,
+                "editor_type": info["editor_type"],
+                "active": cid == _active_conn_id,
+                "connected_at": info["connected_at"],
+                "text_len": r.doc_state["text_len"] if r else 0,
+            })
+        return web.json_response({"result": {"count": len(docs), "docs": docs, "active": _active_conn_id}})
+
+    # 本地路由：get_context / ack_events 走 rules，按 doc_id 路由
     if tool == "get_context":
-        return web.json_response({"result": rules.get_context()})
+        if not doc_id or doc_id not in _rules_registry:
+            return web.json_response({"error": "no such doc_id: " + str(doc_id), "available": list(_rules_registry.keys())}, status=404)
+        return web.json_response({"result": get_rules(doc_id).get_context()})
     if tool == "ack_events":
-        result = rules.ack_events(
+        if not doc_id or doc_id not in _rules_registry:
+            return web.json_response({"error": "no such doc_id: " + str(doc_id)}, status=404)
+        result = get_rules(doc_id).ack_events(
             event_ids=params.get("event_ids"),
             ack_all=params.get("ack_all", False),
         )
         return web.json_response({"result": result})
 
-    if not plugin_ws:
-        return web.json_response({"error": "no plugin connected (open a document in OnlyOffice with AI Bridge plugin running)"}, status=503)
+    # 转发到插件：按 doc_id 路由
+    if not doc_id or doc_id not in plugins:
+        return web.json_response({"error": "no plugin connected for doc_id=" + str(doc_id), "available": list(plugins.keys())}, status=503)
 
+    ws = plugins[doc_id]["ws"]
+    plugins[doc_id]["last_active"] = time.time()
     cmd_id = data.get("id") or uuid.uuid4().hex
     timeout = float(data.get("timeout", 30))
 
     fut = loop.create_future()
-    pending[cmd_id] = fut
+    pending[cmd_id] = {"fut": fut, "conn_id": doc_id}
 
     try:
-        await plugin_ws.send(json.dumps({"id": cmd_id, "tool": tool, "params": params}))
+        await ws.send(json.dumps({"id": cmd_id, "tool": tool, "params": params}))
     except Exception as e:
         pending.pop(cmd_id, None)
         return web.json_response({"error": "send to plugin failed: " + str(e)}, status=500)
@@ -315,12 +350,23 @@ async def handle_execute(request):
 
 
 async def handle_status(request):
+    docs = []
+    for cid, info in plugins.items():
+        r = _rules_registry.get(cid)
+        docs.append({
+            "doc_id": cid,
+            "editor_type": info["editor_type"],
+            "active": cid == _active_conn_id,
+            "events_total": len(r.events) if r else 0,
+            "unread": (len(r.events) - r._ack_cursor) if r else 0,
+        })
     return web.json_response({
         "bridge": "running",
-        "plugin_connected": plugin_ws is not None,
+        "plugins_connected": len(plugins),
+        "active_doc": _active_conn_id,
+        "docs": docs,
         "pending_commands": len(pending),
         "watcher_enabled": WATCHER_ENABLED,
-        "rules_state": rules.get_state_summary(),
     })
 
 
@@ -340,10 +386,7 @@ async def main():
     await site.start()
     print("[bridge] HTTP (AI agent)    : http://localhost:8766/execute")
     print("[bridge] watcher enabled    :", WATCHER_ENABLED)
-    print("[bridge] waiting for plugin...")
-
-    if WATCHER_ENABLED:
-        asyncio.ensure_future(watcher_loop())
+    print("[bridge] waiting for plugins... (multi-doc mode)")
 
     await asyncio.Future()  # run forever
 

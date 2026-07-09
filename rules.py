@@ -58,6 +58,13 @@ class Rules:
         # 活跃区域
         self.active_region = None    # {"unit": "paragraph"/"cell"/"slide", "index": int, "radius": int}
 
+        # watcher 运行状态（每文档独立）
+        self.watcher_runtime = {
+            "last_stable_hash": None,
+            "last_stable_len": 0,
+            "last_notify_time": 0,
+        }
+
         self._lock = threading.RLock()   # 可重入锁：get_context 调 evaluate，update_doc_state 调 _locate
 
     # ===== 配置热加载 =====
@@ -324,5 +331,25 @@ class Rules:
             }
 
 
-# 单例
+# 单例（兼容旧代码的 bridge 直接 import）
 rules = Rules()
+
+# 多文档：每文档一份 Rules 实例
+_rules_registry = {}
+
+
+def get_rules(conn_id):
+    """获取指定文档的 Rules 实例，不存在则创建"""
+    if conn_id not in _rules_registry:
+        _rules_registry[conn_id] = Rules()
+    return _rules_registry[conn_id]
+
+
+def remove_rules(conn_id):
+    """文档断开时清理"""
+    _rules_registry.pop(conn_id, None)
+
+
+def all_rules():
+    """返回 {conn_id: Rules} 字典"""
+    return dict(_rules_registry)
