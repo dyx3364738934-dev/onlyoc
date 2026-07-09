@@ -5,13 +5,19 @@ param(
   [string]$File = ""
 )
 
-$pluginSrc = "C:\Users\33647\Desktop\大宗\ai-bridge-plugin"
+# 用 $PSScriptRoot 自动定位仓库根目录（脚本所在目录），不硬编码路径
+$pluginSrc = $PSScriptRoot
 $ooExe = "C:\Program Files\ONLYOFFICE\DesktopEditors\DesktopEditors.exe"
 
-# 1. 语法检查 code.js
+# 1. 语法检查 code.js + bridge.py
 Write-Host "1. 语法检查..." -ForegroundColor Cyan
-node --check "$pluginSrc\scripts\code.js"
-if ($LASTEXITCODE -ne 0) { Write-Host "code.js 语法错误" -ForegroundColor Red; exit 1 }
+$nodeCmd = Get-Command node -ErrorAction SilentlyContinue
+if ($nodeCmd) {
+  node --check "$pluginSrc\scripts\code.js"
+  if ($LASTEXITCODE -ne 0) { Write-Host "code.js 语法错误" -ForegroundColor Red; exit 1 }
+} else {
+  Write-Host "   跳过 code.js 语法检查（未安装 Node.js，可选依赖）" -ForegroundColor Yellow
+}
 python -c "import py_compile; py_compile.compile(r'$pluginSrc\bridge.py', doraise=True)"
 if ($LASTEXITCODE -ne 0) { Write-Host "bridge.py 语法错误" -ForegroundColor Red; exit 1 }
 Write-Host "   语法 OK" -ForegroundColor Green

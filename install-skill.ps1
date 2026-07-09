@@ -6,7 +6,8 @@
 # AI agent 调用 onlyoc 命令前通过 skill 工具按需加载，不用把 58 个命令全注入 context
 # （省 ~2000 token/轮）。
 #
-# 未来计划：mcp_server.py 实现 MCP 原生 skill 协议，所有 MCP 客户端通用。
+# 当前只适配 opencode（路径 ~/.config/opencode/skills/onlyoc/）。其他 MCP 客户端
+# （Cursor / Claude Code 等）直接读仓库 skills/onlyoc/SKILL.md 或 README 的「工具列表」段。
 
 $ErrorActionPreference = "Stop"
 

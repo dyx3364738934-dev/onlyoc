@@ -133,19 +133,23 @@ python bridge.py
 
 ### 步骤 6：接 MCP server 到 AI 客户端
 
-**opencode**（`~/.config/opencode/opencode.jsonc`）：
+**opencode**（配置文件路径：`C:\Users\<你的用户名>\.config\opencode\opencode.jsonc`，即 `~/.config/opencode/opencode.jsonc`）：
 
 ```jsonc
 {
   "mcp": {
     "onlyoc": {
       "type": "local",
-      "command": ["python", "C:\\path\\to\\onlyoc\\mcp_server.py"],
+      "command": ["python", "C:\\Users\\你的用户名\\Desktop\\onlyoc\\mcp_server.py"],
       "enabled": true
     }
   }
 }
 ```
+
+> 把 `command` 里的路径改成你**克隆仓库的实际路径**。JSON 里反斜杠要双写 `\\`（转义），或者用正斜杠 `/` 也行（Python 和 Windows 都认）。
+
+> 如果 `opencode.jsonc` 不存在就新建。文件已有其他 MCP 配置时，把 `onlyoc` 加到 `mcp` 对象里即可，别覆盖整个文件。
 
 重启 opencode，`/mcp` 看到 onlyoc 已连接即可。
 
@@ -177,7 +181,9 @@ MD5 一致，安装成功
 不用 MCP 也能调，直接 POST 到桥：
 
 ```powershell
-curl -X POST http://localhost:8766/execute `
+# 注意：Windows PowerShell 5.1 里 curl 是 Invoke-WebRequest 的别名，
+# 用 curl.exe 明确调用系统自带的真正 curl（Win10 1803+ 自带）
+curl.exe -X POST http://localhost:8766/execute `
   -H "Content-Type: application/json" `
   -d '{"tool":"ping","params":{}}'
 ```
@@ -198,10 +204,10 @@ curl -X POST http://localhost:8766/execute `
 python test_rules.py
 
 # 查状态
-curl http://localhost:8766/status
+curl.exe http://localhost:8766/status
 
 # 列文档（确认 doc_name 字段有文件名）
-curl -X POST http://localhost:8766/execute -H "Content-Type: application/json" -d '{"tool":"list_docs","params":{}}'
+curl.exe -X POST http://localhost:8766/execute -H "Content-Type: application/json" -d '{"tool":"list_docs","params":{}}'
 ```
 
 ## 开发工作流（改 code.js 后重载）
@@ -214,13 +220,13 @@ curl -X POST http://localhost:8766/execute -H "Content-Type: application/json" -
 ```
 
 `reload.ps1` 自动完成：
-1. `node --check` 语法检查
+1. 语法检查：`node --check code.js`（未装 Node.js 则跳过，只警告）+ `py_compile bridge.py`
 2. `sync.ps1` 同步到 OnlyOffice 加载目录
-3. 关闭 OnlyOffice（`Stop-Process -Force`）
+3. 优雅关闭 OnlyOffice（`CloseMainWindow` 发 WM_CLOSE，有未保存修改会弹保存提示等你选）
 4. `DesktopEditors.exe --edit="文件路径"` 命令行重开
 5. 等 6 秒验证 onlyoc 自动连上
 
-> ⚠️ 当前 `reload.ps1` 用强杀关闭，未保存修改会丢失。需要保留成果时先手动 Ctrl+S 保存，或用优雅关闭（开发中）。
+> ⚠️ 第 3 步是**优雅关闭**（不是强杀）：如果文档有未保存修改，OnlyOffice 会弹保存提示等你选。你选「保存」或「不保存」才会继续；选「取消」则 reload 中止，需要你手动处理完再跑一次。
 
 ## 工具列表（58 命令）
 

@@ -1,14 +1,25 @@
 # 同步插件文件到 OnlyOffice 加载目录
 # OnlyOffice 桌面版把插件复制到 sdkjs-plugins\<GUID>\，改源文件不会自动同步
 # 用法：改完 code.js 后运行此脚本，再重启 OnlyOffice
-$src = "C:\Users\33647\Desktop\大宗\ai-bridge-plugin"
+# 首次安装时插件目录不存在，本脚本会自动创建
+# 用 $PSScriptRoot 自动定位仓库根目录（脚本所在目录），不硬编码路径
+$src = $PSScriptRoot
 $guid = "{a1e7f3c2-9b4d-4e8a-b6f5-1d2c3b4a5e6f}"
 $dst = "$env:LOCALAPPDATA\ONLYOFFICE\DesktopEditors\data\sdkjs-plugins\$guid"
 
+# 首次安装：插件目录不存在 -> 自动创建（不 exit）
 if (-not (Test-Path $dst)) {
-  Write-Host "目标目录不存在: $dst" -ForegroundColor Red
-  Write-Host "OnlyOffice 可能未安装此插件" -ForegroundColor Red
-  exit 1
+  # 检查 OnlyOffice 父目录是否存在（确认 OnlyOffice 已安装）
+  $ooPluginsParent = Split-Path $dst -Parent
+  if (-not (Test-Path $ooPluginsParent)) {
+    Write-Host "OnlyOffice 插件目录不存在: $ooPluginsParent" -ForegroundColor Red
+    Write-Host "请确认 OnlyOffice DesktopEditors 已安装并至少运行过一次" -ForegroundColor Red
+    exit 1
+  }
+  Write-Host "首次安装：创建插件目录 $dst" -ForegroundColor Cyan
+  New-Item -ItemType Directory -Path $dst -Force | Out-Null
+  New-Item -ItemType Directory -Path "$dst\scripts" -Force | Out-Null
+  New-Item -ItemType Directory -Path "$dst\resources\img" -Force | Out-Null
 }
 
 # 检查 OnlyOffice 是否在运行

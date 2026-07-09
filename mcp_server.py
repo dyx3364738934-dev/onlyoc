@@ -1,6 +1,6 @@
 """
 onlyoc MCP server - opencode 适配层
-stdio MCP server，1 个元工具 onlyoc_call 包 41 个子命令，转发到 HTTP 桥（8766）
+stdio MCP server，1 个元工具 onlyoc_call 包 58 个子命令，转发到 HTTP 桥（8766）
 让 opencode 原生调用，跨对话持久。懒加载设计：上下文只占 1 个工具 + 极简 description，完整文档在 onlyoc skill 里。
 
 依赖: pip install mcp httpx
@@ -131,9 +131,10 @@ async def call_tool(name: str, arguments: dict):
             r = await client.post(BRIDGE_URL, json=payload)
             data = r.json()
     except httpx.ConnectError:
+        bridge_hint = "python " + os.path.join(os.path.dirname(os.path.abspath(__file__)), "bridge.py")
         return [TextContent(type="text", text=json.dumps(
             {"error": "bridge not running at " + BRIDGE_URL + ". Start bridge.py first.",
-             "hint": "python C:\\Users\\33647\\Desktop\\大宗\\ai-bridge-plugin\\bridge.py"},
+             "hint": bridge_hint},
             ensure_ascii=False))]
     except httpx.ReadTimeout:
         return [TextContent(type="text", text=json.dumps(
