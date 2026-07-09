@@ -412,7 +412,7 @@ has_more? → 继续 / 收尾回复
 - **params 数组字符串容错**：MCP/bridge 链路某环节 JSON.stringify 了数组，加 `_unstr` 反序列化兜底
 
 ### 已知 OnlyOffice API 限制（当前版本未提供）
-- `align_horizontal` / `align_vertical` 读取：ApiRange 无 `GetAlignHorizontal/GetAlignVertical`，CellXfs 内部 `asc_getHorAlign` 未公开
+- `align_horizontal` / `align_vertical` 读取：ApiRange/ApiCell/ApiFont 均无公开 Get 方法（官方只有 `SetAlignHorizontal`/`SetAlignVertical`）。内部 CellXfs 的 `asc_getHorAlign`/`asc_getVertAlign` 字段名随版本混淆（`Ba`/`Sa`/`WE`/`$V` 等），`range.Ab.Ba` 路径下 prototype 无此方法，不可靠访问。**set 能写，get 读不回**。需要读对齐时用 openpyxl（用户先 Ctrl+S 保存）：`load_workbook(path).active[addr].alignment.horizontal/.vertical`
 - border 读取：同上 `asc_getBorderTop` 等未公开
 - `ApiFont` 类在 cell SDK 里只有 `GetBold/GetItalic/GetSize/GetName/GetColor` 等，没有 `GetHex/GetRGBA`
 

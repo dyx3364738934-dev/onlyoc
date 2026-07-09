@@ -1450,9 +1450,16 @@
           } catch(e) {}
           try { result.wrap_text = range.GetWrapText(); } catch(e) {}
           try { result.number_format = range.GetNumberFormat(); } catch(e) {}
-          // align_horizontal / align_vertical：OnlyOffice ApiRange 没有 GetAlignHorizontal/GetAlignVertical，
-          // ApiCharacters 也没有。CellXfs (Da) 内部类有 asc_getHorAlign 但未暴露为公共 API。
-          // 这两个字段保持 undefined 表示 OnlyOffice 当前版本无法读取。
+          // align_horizontal / align_vertical：OnlyOffice 9.x ApiRange/ApiCell/ApiFont
+          // 均无公开 Get 方法（官方文档只有 SetAlignHorizontal/SetAlignVertical）。
+          // 内部 CellXfs 有 asc_getHorAlign/asc_getVertAlign 但：
+          //   1. 字段名随版本混淆（Ba/Sa/WE/$V 等），直接访问不可靠
+          //   2. range.Ab.Ba 虽然构造器名是 Da(CellXfs)，但 prototype 上无此方法
+          //      （callCommand 上下文里 Asc.asc_CellXfs 指向的 Da 可能不是同一个）
+          // 结论：当前版本无法可靠读取对齐。set_cell_format 能写（SetAlignHorizontal/
+          // SetAlignVertical 正常），get 读不回。AI 需要对齐信息时：
+          //   - 用户先 Ctrl+S 保存，AI 用 openpyxl 读（load_workbook(path).active[addr].alignment）
+          //   - 或 AI 自己记录之前 set_cell_format 设过什么
           return result;
         } catch (e) {
           return { error: String(e) };
