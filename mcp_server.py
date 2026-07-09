@@ -23,7 +23,7 @@ server = Server("onlyoc")
 
 # 29 个子工具的文档（只作 description 展示，不单独注册为 MCP 工具）
 TOOLS_DOC = """
-onlyoc - OnlyOffice 文档控制桥（1 个元工具包 37 个命令，支持多文档）
+onlyoc - OnlyOffice 文档控制桥（1 个元工具包 38 个命令，支持多文档）
 
 调用方式：onlyoc_call(tool=<命令名>, params={<该命令的参数>}, doc_id=<可选文档标识>)
   - 不传 doc_id 时默认操作最近活跃的文档
@@ -32,6 +32,10 @@ onlyoc - OnlyOffice 文档控制桥（1 个元工具包 37 个命令，支持多
 === 多文档 ===
 list_docs() - 列出所有连接的文档。返回 {count, docs:[{doc_id, editor_type, active, text_len}], active}
   多个 OnlyOffice 文档同时开 onlyoc 插件时，每个文档独立连接、独立 watcher、独立事件队列。
+
+=== 风格预设（本地处理，不转发插件）===
+get_style_presets(preset?) - 查 PPT 风格预设库。不传 preset 返回所有预设名+描述；传 preset 名返回该预设完整参数（section_bg/content_bg/title_color/text_color/accent_color/title_size/text_size）。做 PPT 前先调这个选风格，再按参数调 set_slide_background/add_slide/set_slide_text。
+  可用预设：business_dark（商务深蓝）/academic_clean（学院清爽）/warning_safety（警示安全）/tech_gradient（科技渐变）/minimal_light（极简白）/warm_earth（暖色大地）
 
 === 基础 ===
 ping() - 验证桥+插件+OnlyOffice 连接是否活着，返回 {ok, msg, time}
@@ -87,9 +91,9 @@ add_shape(slide_index=-1, shape_type="rect", width, height, x, y, fill_color?, s
 insert_image_from_url(url, width=200, height=150, slide_index=-1, x?, y?) - 从 URL 下载图片插入文档（像素）。PPT 支持 slide_index 定位 + x/y(EMU) 定位
 """
 
-# 37 个子工具名（枚举值）
+# 38 个子工具名（枚举值）
 SUB_TOOLS = [
-    "list_docs",
+    "list_docs", "get_style_presets",
     "ping", "get_doc_info", "get_full_text", "get_structure",
     "get_context", "ack_events",
     "insert_text", "insert_paragraph_at", "search_text", "replace_text",
@@ -150,6 +154,30 @@ async def call_tool(name: str, arguments: dict):
         return [TextContent(type="text", text=json.dumps(
             {"error": "unknown sub-tool: " + str(tool), "available": SUB_TOOLS},
             ensure_ascii=False))]
+
+    # 本地路由：get_style_presets 在 mcp_server 本地处理（读 style_presets.json）
+    if tool == "get_style_presets":
+        preset_name = params.get("preset")
+        presets_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "style_presets.json")
+        try:
+            with open(presets_path, "r", encoding="utf-8") as f:
+                presets = json.load(f)
+            # 过滤掉 _comment
+            presets = {k: v for k, v in presets.items() if not k.startswith("_")}
+            if preset_name:
+                if preset_name in presets:
+                    return [TextContent(type="text", text=json.dumps(
+                        {"preset": preset_name, "params": presets[preset_name]}, ensure_ascii=False, indent=2))]
+                else:
+                    return [TextContent(type="text", text=json.dumps(
+                        {"error": "preset not found: " + preset_name, "available": list(presets.keys())}, ensure_ascii=False))]
+            else:
+                summary = [{"id": k, "name": v.get("name", k), "desc": v.get("desc", "")} for k, v in presets.items()]
+                return [TextContent(type="text", text=json.dumps(
+                    {"presets": summary}, ensure_ascii=False, indent=2))]
+        except Exception as e:
+            return [TextContent(type="text", text=json.dumps(
+                {"error": "style_presets.json load failed: " + str(e)}, ensure_ascii=False))]
 
     payload = {"tool": tool, "params": params}
     if doc_id:

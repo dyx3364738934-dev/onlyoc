@@ -1,0 +1,81 @@
+{
+  "_comment": "onlyoc PPT 风格预设库。做 PPT 时选一套，AI 按 preset 名引用配色/字号/版式参数。加新风格直接追加。",
+
+  "business_dark": {
+    "name": "商务深蓝",
+    "desc": "深蓝渐变背景 + 白字，适合企业报告/正式场合",
+    "section_bg": {"type": "gradient", "color": [20, 30, 60], "color2": [40, 60, 100]},
+    "content_bg": {"type": "solid", "color": [248, 249, 252]},
+    "title_color": "white",
+    "text_color": "black",
+    "accent_color": [255, 165, 0],
+    "title_size": 44,
+    "text_size": 20,
+    "section_text_color": "white"
+  },
+
+  "academic_clean": {
+    "name": "学院清爽",
+    "desc": "浅灰背景 + 深蓝标题 + 黑字，适合学术/班会",
+    "section_bg": {"type": "solid", "color": [240, 244, 248]},
+    "content_bg": {"type": "solid", "color": [255, 255, 255]},
+    "title_color": "black",
+    "text_color": "black",
+    "accent_color": [30, 80, 160],
+    "title_size": 40,
+    "text_size": 22,
+    "section_text_color": "black"
+  },
+
+  "warning_safety": {
+    "name": "警示安全",
+    "desc": "深红渐变章节页 + 米白内容页，适合安全/反诈主题",
+    "section_bg": {"type": "gradient", "color": [120, 20, 20], "color2": [180, 40, 40]},
+    "content_bg": {"type": "solid", "color": [252, 248, 240]},
+    "title_color": "white",
+    "text_color": "black",
+    "accent_color": [200, 50, 50],
+    "title_size": 44,
+    "text_size": 20,
+    "section_text_color": "white"
+  },
+
+  "tech_gradient": {
+    "name": "科技渐变",
+    "desc": "紫黑渐变 + 青色强调，适合技术/产品演示",
+    "section_bg": {"type": "gradient", "color": [25, 15, 45], "color2": [55, 35, 90]},
+    "content_bg": {"type": "solid", "color": [20, 20, 30]},
+    "title_color": "white",
+    "text_color": "white",
+    "accent_color": [0, 200, 200],
+    "title_size": 42,
+    "text_size": 20,
+    "section_text_color": "white"
+  },
+
+  "minimal_light": {
+    "name": "极简白",
+    "desc": "纯白背景 + 黑字 + 单色强调，极简主义",
+    "section_bg": {"type": "solid", "color": [255, 255, 255]},
+    "content_bg": {"type": "solid", "color": [255, 255, 255]},
+    "title_color": "black",
+    "text_color": "black",
+    "accent_color": [30, 30, 30],
+    "title_size": 40,
+    "text_size": 22,
+    "section_text_color": "black"
+  },
+
+  "warm_earth": {
+    "name": "暖色大地",
+    "desc": "米色背景 + 棕色标题，适合人文/教育",
+    "section_bg": {"type": "gradient", "color": [180, 140, 100], "color2": [210, 180, 140]},
+    "content_bg": {"type": "solid", "color": [252, 248, 240]},
+    "title_color": "white",
+    "text_color": [60, 40, 20],
+    "accent_color": [140, 90, 50],
+    "title_size": 42,
+    "text_size": 21,
+    "section_text_color": "white"
+  }
+}
