@@ -14,8 +14,10 @@
       "EditorsSupport": [
         "word",
         "cell",
-        "slide"
+        "slide",
+        "pdf"
       ],
+      "type": "background",
       "isVisual": true,
       "isModal": false,
       "isInsideMode": true,

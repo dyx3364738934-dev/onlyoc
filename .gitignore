@@ -11,6 +11,9 @@ __pycache__/
 *.pyc
 *.pyo
 
+# 开发备份
+scripts/*.bak
+
 # 系统
 .DS_Store
 Thumbs.db

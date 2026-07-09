@@ -216,8 +216,16 @@ async def watcher_loop_conn(conn_id):
     """单个文档的监视协程"""
     await asyncio.sleep(5)
     print("[watcher] started for " + conn_id)
+    _doc_info_tick = 0  # 每 6 轮刷新一次 doc_info（约 48 秒）
     while conn_id in plugins:
         try:
+            # 首次及定期获取 doc_info 缓存（slide_count/paragraph_count 等）
+            # 供 list_docs 返回，让 AI 能区分多个文档
+            if _doc_info_tick % 6 == 0:
+                di_msg = await _watcher_send(conn_id, "get_doc_info", {}, timeout=8)
+                if di_msg and "result" in di_msg and conn_id in plugins:
+                    plugins[conn_id]["doc_info"] = di_msg["result"]
+            _doc_info_tick += 1
             result = await _watcher_send(conn_id, "get_full_text", {}, timeout=8)
             if result and "result" in result:
                 text = result["result"].get("text", "")
@@ -237,9 +245,14 @@ async def plugin_handler(websocket):
     global _conn_counter, _active_conn_id
     _conn_counter += 1
     conn_id = "doc_" + str(_conn_counter)
-    plugins[conn_id] = {"ws": websocket, "editor_type": "", "connected_at": time.time(), "last_active": time.time()}
-    _active_conn_id = conn_id   # 最新连接默认为活跃目标
-    print("[bridge] plugin connected: " + conn_id)
+    plugins[conn_id] = {"ws": websocket, "editor_type": "", "doc_name": "", "connected_at": time.time(), "last_active": time.time(), "doc_info": {}}
+    # 活跃文档切换策略：新连接不抢占正在被 AI 频繁操作的文档（60 秒内有活动）
+    # 避免"先开目标 PPT 再开参考 PPT，_active 被切到参考 PPT，AI 默认操作错文档"
+    now = time.time()
+    cur = plugins.get(_active_conn_id) if _active_conn_id else None
+    if _active_conn_id is None or cur is None or (now - cur.get("last_active", 0) > 60):
+        _active_conn_id = conn_id
+    print("[bridge] plugin connected: " + conn_id + " (active=" + str(_active_conn_id) + ")")
     # 启动该文档的 watcher 协程
     if WATCHER_ENABLED:
         asyncio.ensure_future(watcher_loop_conn(conn_id))
@@ -250,11 +263,14 @@ async def plugin_handler(websocket):
             except json.JSONDecodeError:
                 continue
             cmd_id = msg.get("id")
-            # hello 消息：插件连上后报 editorType
+            # hello 消息：插件连上后报 editorType + docName（文件名）
             if msg.get("type") == "hello":
                 et = msg.get("editorType", "")
+                dn = msg.get("docName", "")
                 if conn_id in plugins:
                     plugins[conn_id]["editor_type"] = et
+                    if dn:
+                        plugins[conn_id]["doc_name"] = dn
                 _send_plugin_log(conn_id, "桥已连接" + ("，watcher 运行中" if WATCHER_ENABLED else ""))
                 continue
             if cmd_id and cmd_id in pending:
@@ -300,12 +316,20 @@ async def handle_execute(request):
         docs = []
         for cid, info in plugins.items():
             r = _rules_registry.get(cid)
+            di = info.get("doc_info") or {}
             docs.append({
                 "doc_id": cid,
                 "editor_type": info["editor_type"],
+                "doc_name": info.get("doc_name", ""),
                 "active": cid == _active_conn_id,
                 "connected_at": info["connected_at"],
                 "text_len": r.doc_state["text_len"] if r else 0,
+                "slide_count": di.get("slideCount"),
+                "paragraph_count": di.get("paragraphCount"),
+                "table_count": di.get("tableCount"),
+                "sheet_name": di.get("sheetName"),
+                "row_count": di.get("rowCount"),
+                "col_count": di.get("colCount"),
             })
         return web.json_response({"result": {"count": len(docs), "docs": docs, "active": _active_conn_id}})
 

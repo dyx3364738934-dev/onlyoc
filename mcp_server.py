@@ -30,8 +30,10 @@ onlyoc - OnlyOffice 文档控制桥（1 个元工具包 38 个命令，支持多
   - 多文档并存时先调 list_docs 看有哪些，再指定 doc_id 操作
 
 === 多文档 ===
-list_docs() - 列出所有连接的文档。返回 {count, docs:[{doc_id, editor_type, active, text_len}], active}
+list_docs() - 列出所有连接的文档。返回 {count, docs:[{doc_id, editor_type, active, connected_at, text_len, slide_count, paragraph_count, table_count, sheet_name, row_count, col_count}], active}
   多个 OnlyOffice 文档同时开 onlyoc 插件时，每个文档独立连接、独立 watcher、独立事件队列。
+  slide_count/paragraph_count 等字段由 watcher 缓存（首次连接约 5 秒后可用），用于区分多个文档（如"空目标文档"vs"有内容的参考文档"）。
+  多文档操作时务必先调 list_docs 看清 doc_id 和特征，再指定 doc_id 操作，不要依赖默认活跃文档。
 
 === 风格预设（本地处理，不转发插件）===
 get_style_presets(preset?) - 查 PPT 风格预设库。不传 preset 返回所有预设名+描述；传 preset 名返回该预设完整参数（section_bg/content_bg/title_color/text_color/accent_color/title_size/text_size）。做 PPT 前先调这个选风格，再按参数调 set_slide_background/add_slide/set_slide_text。
@@ -58,7 +60,7 @@ replace_text(find, replace="", replace_all=true) - 查找替换
 delete_paragraph(index) - 删除指定段落
 update_paragraph(index, text) - 修改指定段落文本
 get_paragraph_format(index) - 读段落格式（bold/italic/fontSize/align/color）
-set_paragraph_format(index, bold?, italic?, underline?, font_size?, align?, color?) - 改段落格式，只改提供的字段。color=[r,g,b] 0-255
+set_paragraph_format(index, bold?, italic?, underline?, font_size?, align?, font_name?, color?) - 改段落格式（仅 Word 文档，PPT 勿用），只改提供的字段。font_name 为字体名（如 "微软雅黑"/"Calibri"）。color 支持 [r,g,b]/[[r,g,b]]/"white"/"black"/#RRGGBB，非法值会报错而非崩溃
 
 === Word 表格 ===
 get_tables() - 列出所有表格（index/rows/cols）
@@ -79,16 +81,16 @@ get_used_range() - 读活动表已用区域全部单元格
 === PPT ===
 get_slides() - 列出所有幻灯片及 shapes 预览
 get_slide_content(slide_index) - 读幻灯片所有 shape 的文本
-set_slide_text(slide_index, shape_index, text, text_color?, font_size?, bold?) - 改 shape 文本。text_color: black/white
+set_slide_text(slide_index, shape_index, text, text_color?, font_size?, bold?, font_name?) - 改 shape 文本。text_color 支持 "white"/"black"/[r,g,b]/[[r,g,b]]/#RRGGBB（默认黑）；font_name 为字体名（需系统已装，如 "Comic Sans MS"），用 run.SetFontFamily 生效
 add_slide(title?, text?, text_color="black", title_size=44, text_size=0) - 末尾加幻灯片。text_size=0 自动按行数缩字号
 delete_slide(slide_index) - 删除指定幻灯片
 reorder_slides(from, to) - 移动幻灯片位置
-set_slide_background(slide_index=-1, type="solid"/"gradient", color=[r,g,b], color2?) - 设背景。slide_index=-1 全部
+set_slide_background(slide_index=-1, type="solid"/"gradient", color=[r,g,b], color2?, alpha?=255) - 设背景。slide_index=-1 全部。color/color2 支持 [r,g,b]/[[r,g,b]]/"white"/"black"/#RRGGBB。gradient 现已生效（两色线性渐变）。alpha 0-255，<255 为半透明
 set_slide_transition(slide_index=-1, effect="effectRandom", speed="fast") - 设转场效果。slide_index=-1 表示所有幻灯片
-add_shape(slide_index=-1, shape_type="rect", width, height, x, y, fill_color?, stroke_color?, stroke_width=0, text?, text_color="black", font_size=18, bold=false, align="left") - PPT 自由布局形状（矩形/色块/文本框），可定位置尺寸填充色文字。坐标单位 EMU
+add_shape(slide_index=-1, shape_type="rect", width, height, x, y, fill_color?, stroke_color?, stroke_width=0, text?, text_color="black", font_size=18, bold=false, align="left", alpha?=255, font_name?, z_order?="front") - PPT 自由布局形状（矩形/色块/文本框）。fill_color/stroke_color/text_color 支持 [r,g,b]/[[r,g,b]]/"white"/"black"/#RRGGBB，fill_color 可带第4元素做 alpha。font_name 用 run.SetFontFamily 生效。z_order="front"(默认)/"back" 控制层级（best-effort）。alpha 0-255 半透明填充。坐标单位 EMU，width/height 建议 >= 5000000 EMU
 
 === 图片 ===
-insert_image_from_url(url, width=200, height=150, slide_index=-1, x?, y?) - 从 URL 下载图片插入文档（像素）。PPT 支持 slide_index 定位 + x/y(EMU) 定位
+insert_image_from_url(url, width=200, height=150, slide_index=-1, x?, y?, z_order?="front") - 从 URL 下载图片插入文档（width/height 为像素）。PPT 支持 slide_index 定位 + x/y(EMU) 定位。z_order="front"(默认)/"back" 控制层级（best-effort）
 """
 
 # 38 个子工具名（枚举值）
@@ -102,7 +104,8 @@ SUB_TOOLS = [
     "add_table_row", "add_table_column", "delete_table_row", "delete_table_column",
     "get_sheets", "get_range", "set_range", "get_used_range",
     "get_slides", "get_slide_content", "set_slide_text", "add_slide", "delete_slide", "reorder_slides", "set_slide_background", "set_slide_transition", "add_shape",
-    "insert_image_from_url"
+    "insert_image_from_url",
+    "add_pdf_image", "add_pdf_shape", "add_pdf_text"
 ]
 
 TOOLS = [
@@ -207,7 +210,53 @@ async def main():
         await server.run(read, write, server.create_initialization_options())
 
 
+def ensure_bridge_running():
+    """MCP server 启动时自动检查 bridge.py 是否在运行，没有就启动。
+    bridge.py 作为独立进程运行（CREATE_NEW_PROCESS_GROUP + CREATE_NO_WINDOW），
+    不弹窗、不随 MCP server 退出而终止。日志写入 bridge.log。"""
+    import socket
+    import subprocess
+    import time
+
+    bridge_dir = os.path.dirname(os.path.abspath(__file__))
+    bridge_path = os.path.join(bridge_dir, "bridge.py")
+
+    def is_port_open(port):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.settimeout(1)
+            return s.connect_ex(("localhost", port)) == 0
+
+    if is_port_open(8766):
+        print("[onlyoc] bridge already running", file=sys.stderr)
+        return True
+
+    log_file = os.path.join(bridge_dir, "bridge.log")
+    try:
+        log_f = open(log_file, "w", encoding="utf-8")
+        subprocess.Popen(
+            [sys.executable, "-u", bridge_path],
+            cwd=bridge_dir,
+            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP | 0x08000000,
+            stdout=log_f,
+            stderr=subprocess.STDOUT,
+        )
+        print("[onlyoc] bridge.py auto-started (log: " + log_file + ")", file=sys.stderr)
+    except Exception as e:
+        print("[onlyoc] failed to start bridge: " + str(e), file=sys.stderr)
+        return False
+
+    for _ in range(10):
+        time.sleep(0.5)
+        if is_port_open(8766):
+            print("[onlyoc] bridge ready", file=sys.stderr)
+            return True
+
+    print("[onlyoc] bridge start timeout (5s), check bridge.log", file=sys.stderr)
+    return False
+
+
 if __name__ == "__main__":
+    ensure_bridge_running()
     try:
         asyncio.run(main())
     except KeyboardInterrupt:

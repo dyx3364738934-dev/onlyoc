@@ -43,7 +43,39 @@
   let _currentCmdId = 0;
   let _cmdTimer = null;     // 超时 timer
 
-  const runCommand = (scope, func) => {
+  // 自动收集所有写入过的 scope key，下次命令前统一置空防止残留。
+  // 替代手动 _SCOPE_KEYS 清单（曾漏掉 _tblIdx 和 21 个 ip_ 前缀 key）。
+  // editorType 是 init 时常驻的，不清理。
+  const _usedScopeKeys = new Set();
+
+  // 写入 scope：基本类型直写，复杂类型 JSON 序列化（数组/对象在 Asc.scope 写不进去）
+  const _writeScope = (k, v) => {
+    _usedScopeKeys.add(k);
+    if (v === undefined) {
+      // 显式置空（Asc.scope.delete 可能不生效）
+      try { Asc.scope[k] = undefined; } catch (e) {}
+      return;
+    }
+    if (v === null) {
+      try { Asc.scope[k] = null; } catch (e) {}
+      return;
+    }
+    if (typeof v === "object") {
+      // 数组/对象转 JSON 字符串
+      try {
+        Asc.scope[k] = JSON.stringify(v);
+      } catch (e) {
+        try { Asc.scope[k] = String(v); } catch (e2) {}
+      }
+      return;
+    }
+    // 基本类型（string/number/boolean）
+    try { Asc.scope[k] = v; } catch (e) {}
+  };
+
+  // recalc 参数已废弃 --callCommand 的 isCalc 用默认值，第三参不再传递。
+  // 保留签名兼容旧调用（20 处 tool 仍传 true），但值被忽略。
+  const runCommand = (scope, func, _recalc) => {
     return new Promise((resolve, reject) => {
       _cmdQueue.push({ scope: scope || {}, func, resolve, reject });
       _drainQueue();
@@ -56,16 +88,18 @@
     const item = _cmdQueue.shift();
     _currentCmdId = ++_cmdId;
     const thisCmdId = _currentCmdId;
-    // 清理旧 scope key（保留 editorType）防止残留脏数据
-    for (const k in Asc.scope) {
-      if (k !== "editorType" && Object.prototype.hasOwnProperty.call(Asc.scope, k)) {
-        try { delete Asc.scope[k]; } catch (e) {}
+    // 显式置空所有历史写入过的 scope key（替代不可靠的 delete）
+    // editorType 是 init 时常驻的，不清理
+    _usedScopeKeys.forEach((k) => {
+      if (k !== "editorType") {
+        try { Asc.scope[k] = undefined; } catch (e) {}
       }
-    }
+    });
+    // 写入新 scope
     const scope = item.scope;
     for (const k in scope) {
       if (Object.prototype.hasOwnProperty.call(scope, k)) {
-        Asc.scope[k] = scope[k];
+        _writeScope(k, scope[k]);
       }
     }
     _currentResolve = item.resolve;
@@ -79,6 +113,11 @@
       _drainQueue();
     }, CMD_TIMEOUT);
     try {
+      // callCommand(func, isClose) --只传 2 参。
+      // isClose=false：执行后不关闭插件窗口（常驻侧边栏需要）。
+      // isCalc（第三参）不传，用默认值。注释里曾写"isRecalculate=true 会导致 PPT WS 断连"，
+      // 但那是对 isCalc 的误判 -- 实际 callCommand 第二参是 isClose 不是 isRecalculate。
+      // 界面不刷新的根因待排查，但不是这里能修的。
       Asc.plugin.callCommand(item.func, false);
     } catch (e) {
       if (_cmdTimer) { clearTimeout(_cmdTimer); _cmdTimer = null; }
@@ -119,15 +158,204 @@
     }
   };
 
+  // ===== 颜色参数归一化（修复 fill_color/text_color 强制白、NaN 引发崩溃）=====
+  // 支持 [r,g,b] / [[r,g,b]] / [r,g,b,a] / "white" / "black" / "#RRGGBB" / null
+  // 返回 {r,g,b,a} 或 null（null=无效，调用方据此报错，绝不传 NaN 进 OnlyOffice）
+  const parseColor = (c, alpha) => {
+    const a0 = (alpha === undefined || alpha === null) ? 255 : parseInt(alpha, 10);
+    if (c === null || c === undefined) return null;
+    if (typeof c === "string") {
+      const s = c.toLowerCase();
+      if (s === "white") return { r: 255, g: 255, b: 255, a: a0 };
+      if (s === "black") return { r: 0, g: 0, b: 0, a: a0 };
+      const m = c.match(/^#?([0-9a-fA-F]{6})$/);
+      if (m) {
+        const n = parseInt(m[1], 16);
+        return { r: (n >> 16) & 255, g: (n >> 8) & 255, b: n & 255, a: a0 };
+      }
+      return null;
+    }
+    let arr = c;
+    if (Array.isArray(c[0])) arr = c[0];   // 兼容 [[r,g,b]]
+    if (!Array.isArray(arr) || arr.length < 3) return null;
+    const r = parseInt(arr[0], 10), g = parseInt(arr[1], 10), b = parseInt(arr[2], 10);
+    if ([r, g, b].some(isNaN)) return null;
+    const a = (arr.length >= 4 && arr[3] != null && arr[3] !== "") ? parseInt(arr[3], 10) : a0;
+    return { r, g, b, a: (a == null ? 255 : a) };
+  };
+
   // ===== 工具集 =====
   const tools = {
 
     // ========== 基础 ==========
     ping: async () => ({ ok: true, msg: "pong", time: Date.now() }),
 
+    // ========== PDF 专属工具（PDF 编辑器用 ApiPage.AddObject，与 word 分支不同）==========
+    // 单位：pt（磅），内部转 EMU（×12700）。A4 = 595×842 pt。
+    // page_index: -1=最后一页（默认），>=0 指定页
+
+    add_pdf_image: async (params) => {
+      if (!params || !params.src) return { error: "missing src (本地路径或 URL 或 data URI)" };
+      const pageIdx = params.page_index !== undefined ? parseInt(params.page_index, 10) : -1;
+      const x = params.x !== undefined ? parseFloat(params.x) : 0;
+      const y = params.y !== undefined ? parseFloat(params.y) : 0;
+      const w = params.width !== undefined ? parseFloat(params.width) : 100;
+      const h = params.height !== undefined ? parseFloat(params.height) : 100;
+      return runCommand({
+        pimgSrc: params.src,
+        pimgPage: pageIdx,
+        pimgX: Math.round(x * 12700),
+        pimgY: Math.round(y * 12700),
+        pimgW: Math.round(w * 12700),
+        pimgH: Math.round(h * 12700)
+      }, function () {
+        try {
+          var doc = Api.GetDocument();
+          var count = doc.GetPagesCount();
+          var idx = Asc.scope.pimgPage >= 0 ? Asc.scope.pimgPage : (count - 1);
+          var page = doc.GetPage(idx);
+          if (!page) return { error: "page not found: " + idx + " (total " + count + ")" };
+          var img = Api.CreateImage(Asc.scope.pimgSrc, Asc.scope.pimgW, Asc.scope.pimgH);
+          if (!img) return { error: "CreateImage 返回 null（src 可能无效）" };
+          img.SetPosition(Asc.scope.pimgX, Asc.scope.pimgY);
+          page.AddObject(img);
+          return { ok: true, pageIndex: idx, x: Asc.scope.pimgX / 12700, y: Asc.scope.pimgY / 12700, w: Asc.scope.pimgW / 12700, h: Asc.scope.pimgH / 12700 };
+        } catch (e) { return { error: String(e) }; }
+      }, true);
+    },
+
+    add_pdf_shape: async (params) => {
+      if (!params) return { error: "missing params" };
+      const shapeType = params.shape_type || "rect";
+      const pageIdx = params.page_index !== undefined ? parseInt(params.page_index, 10) : -1;
+      const x = params.x !== undefined ? parseFloat(params.x) : 0;
+      const y = params.y !== undefined ? parseFloat(params.y) : 0;
+      const w = params.width !== undefined ? parseFloat(params.width) : 100;
+      const h = params.height !== undefined ? parseFloat(params.height) : 100;
+      const fc = parseColor(params.fill_color, params.alpha);
+      const sc = parseColor(params.stroke_color, 255);
+      const strokeW = params.stroke_width !== undefined ? parseFloat(params.stroke_width) : 0;
+      if (params.fill_color !== undefined && !fc) return { error: "invalid fill_color" };
+      if (params.stroke_color !== undefined && !sc) return { error: "invalid stroke_color" };
+      const tc = parseColor(params.text_color, 255);
+      if (params.text_color !== undefined && !tc) return { error: "invalid text_color" };
+      const fontSize = params.font_size ? parseInt(params.font_size, 10) : 18;
+      const bold = params.bold === true;
+      const align = params.align || "left";
+      const fontName = params.font_name || "";
+      const text = params.text || "";
+      return runCommand({
+        pshType: shapeType, pshPage: pageIdx,
+        pshX: Math.round(x * 12700), pshY: Math.round(y * 12700),
+        pshW: Math.round(w * 12700), pshH: Math.round(h * 12700),
+        pshFR: fc ? fc.r : -1, pshFG: fc ? fc.g : -1, pshFB: fc ? fc.b : -1, pshFA: fc ? fc.a : 255,
+        pshSR: sc ? sc.r : -1, pshSG: sc ? sc.g : -1, pshSB: sc ? sc.b : -1, pshSA: sc ? sc.a : 255,
+        pshSW: Math.round(strokeW * 12700),
+        pshText: text,
+        pshTR: tc ? tc.r : 0, pshTG: tc ? tc.g : 0, pshTB: tc ? tc.b : 0, pshTA: tc ? tc.a : 255,
+        pshFontSize: fontSize, pshBold: bold, pshAlign: align, pshFontName: fontName
+      }, function () {
+        var buildColor = function (r, g, b, a) { return a < 255 ? Api.RGBA(r, g, b, a) : Api.CreateRGBColor(r, g, b); };
+        try {
+          var doc = Api.GetDocument();
+          var count = doc.GetPagesCount();
+          var idx = Asc.scope.pshPage >= 0 ? Asc.scope.pshPage : (count - 1);
+          var page = doc.GetPage(idx);
+          if (!page) return { error: "page not found: " + idx };
+          var fill;
+          if (Asc.scope.pshFR >= 0) {
+            fill = Api.CreateSolidFill(buildColor(Asc.scope.pshFR, Asc.scope.pshFG, Asc.scope.pshFB, Asc.scope.pshFA));
+          } else {
+            fill = Api.CreateNoFill();
+          }
+          var stroke;
+          if (Asc.scope.pshSR >= 0) {
+            stroke = Api.CreateStroke(Asc.scope.pshSW, Api.CreateSolidFill(buildColor(Asc.scope.pshSR, Asc.scope.pshSG, Asc.scope.pshSB, Asc.scope.pshSA)));
+          } else {
+            stroke = Api.CreateStroke(0, Api.CreateNoFill());
+          }
+          var shape = Api.CreateShape(Asc.scope.pshType, Asc.scope.pshW, Asc.scope.pshH, fill, stroke);
+          shape.SetPosition(Asc.scope.pshX, Asc.scope.pshY);
+          page.AddObject(shape);
+          // 文字（PDF 用 GetContent + RichParagraph + RichRun，不是 GetDocContent）
+          if (Asc.scope.pshText) {
+            try {
+              var dc = shape.GetContent();
+              var para = dc.GetElement(0);
+              if (!para) { para = Api.CreateRichParagraph(); dc.Push(para); }
+              para.RemoveAllElements();
+              try { para.SetJc(Asc.scope.pshAlign); } catch (e) {}
+              var run = Api.CreateRichRun();
+              run.SetColor(buildColor(Asc.scope.pshTR, Asc.scope.pshTG, Asc.scope.pshTB, Asc.scope.pshTA));
+              run.SetFontSize(Asc.scope.pshFontSize);
+              if (Asc.scope.pshBold) run.SetBold(true);
+              if (Asc.scope.pshFontName) run.SetFontFamily(Asc.scope.pshFontName);
+              run.AddText(Asc.scope.pshText);
+              para.AddElement(run);
+            } catch (e) {}
+          }
+          return { ok: true, pageIndex: idx, shapeType: Asc.scope.pshType };
+        } catch (e) { return { error: String(e) }; }
+      }, true);
+    },
+
+    add_pdf_text: async (params) => {
+      if (!params || params.text === undefined) return { error: "missing text" };
+      const pageIdx = params.page_index !== undefined ? parseInt(params.page_index, 10) : -1;
+      const x = params.x !== undefined ? parseFloat(params.x) : 50;
+      const y = params.y !== undefined ? parseFloat(params.y) : 50;
+      const w = params.width !== undefined ? parseFloat(params.width) : 400;
+      const fontSize = params.font_size ? parseInt(params.font_size, 10) : 12;
+      const bold = params.bold === true;
+      const italic = params.italic === true;
+      const align = params.align || "left";
+      const fontName = params.font_name || "";
+      const tc = parseColor(params.color, 255);
+      if (params.color !== undefined && !tc) return { error: "invalid color" };
+      return runCommand({
+        ptPage: pageIdx,
+        ptX: Math.round(x * 12700), ptY: Math.round(y * 12700),
+        ptW: Math.round(w * 12700),
+        ptText: params.text,
+        ptFontSize: fontSize, ptBold: bold, ptItalic: italic,
+        ptAlign: align, ptFontName: fontName,
+        ptTR: tc ? tc.r : 0, ptTG: tc ? tc.g : 0, ptTB: tc ? tc.b : 0, ptTA: tc ? tc.a : 255
+      }, function () {
+        var buildColor = function (r, g, b, a) { return a < 255 ? Api.RGBA(r, g, b, a) : Api.CreateRGBColor(r, g, b); };
+        try {
+          var doc = Api.GetDocument();
+          var count = doc.GetPagesCount();
+          var idx = Asc.scope.ptPage >= 0 ? Asc.scope.ptPage : (count - 1);
+          var page = doc.GetPage(idx);
+          if (!page) return { error: "page not found: " + idx };
+          // 用透明矩形承载文字（PDF 用 GetContent + RichParagraph + RichRun）
+          var noFill = Api.CreateNoFill();
+          var stroke = Api.CreateStroke(0, Api.CreateNoFill());
+          var shape = Api.CreateShape("rect", Asc.scope.ptW, Asc.scope.ptFontSize * 12700 * 1.5, noFill, stroke);
+          shape.SetPosition(Asc.scope.ptX, Asc.scope.ptY);
+          page.AddObject(shape);
+          var dc = shape.GetContent();
+          var para = dc.GetElement(0);
+          if (!para) { para = Api.CreateRichParagraph(); dc.Push(para); }
+          para.RemoveAllElements();
+          try { para.SetJc(Asc.scope.ptAlign); } catch (e) {}
+          var run = Api.CreateRichRun();
+          run.SetColor(buildColor(Asc.scope.ptTR, Asc.scope.ptTG, Asc.scope.ptTB, Asc.scope.ptTA));
+          run.SetFontSize(Asc.scope.ptFontSize);
+          if (Asc.scope.ptBold) run.SetBold(true);
+          if (Asc.scope.ptItalic) run.SetItalic(true);
+          if (Asc.scope.ptFontName) run.SetFontFamily(Asc.scope.ptFontName);
+          run.AddText(Asc.scope.ptText);
+          para.AddElement(run);
+          return { ok: true, pageIndex: idx, x: Asc.scope.ptX / 12700, y: Asc.scope.ptY / 12700 };
+        } catch (e) { return { error: String(e) }; }
+      }, true);
+    },
+
     get_doc_info: async () => {
       return runCommand({}, function () {
-        const editorType = Asc.scope.editorType;
+        // PDF 编辑器内部复用 word API，editorType 归一化：pdf 当 word 处理
+        const editorType = Asc.scope.editorType === "pdf" ? "word" : Asc.scope.editorType;
         try {
           if (editorType === "word") {
             const doc = Api.GetDocument();
@@ -178,7 +406,8 @@
 
     get_full_text: async () => {
       return runCommand({}, function () {
-        const editorType = Asc.scope.editorType;
+        // PDF 编辑器内部复用 word API，editorType 归一化：pdf 当 word 处理
+        const editorType = Asc.scope.editorType === "pdf" ? "word" : Asc.scope.editorType;
         try {
           if (editorType === "word") {
             const doc = Api.GetDocument();
@@ -241,7 +470,8 @@
 
     get_structure: async () => {
       return runCommand({}, function () {
-        const editorType = Asc.scope.editorType;
+        // PDF 编辑器内部复用 word API，editorType 归一化：pdf 当 word 处理
+        const editorType = Asc.scope.editorType === "pdf" ? "word" : Asc.scope.editorType;
         try {
           if (editorType === "word") {
             // 用文档元素遍历，index = 文档元素索引（和 delete/update/format 一致）
@@ -312,20 +542,97 @@
         const doc = Api.GetDocument();
         const para = Api.CreateParagraph();
         para.AddText(Asc.scope.text);
-        doc.InsertContent([para]);
+        // Push 追加到文档末尾（InsertContent 插到光标位置，不是末尾）
+        doc.Push(para);
         return { ok: true };
-      });
+      }, true);
     },
 
     insert_paragraph_at: async (params) => {
       if (!params || !params.text) return { error: "missing text" };
-      return runCommand({ text: params.text, index: parseInt(params.index || 0, 10) }, function () {
-        const doc = Api.GetDocument();
-        const para = Api.CreateParagraph();
-        para.AddText(Asc.scope.text);
-        doc.InsertContent([para], false, Asc.scope.index);
-        return { ok: true };
-      });
+      // 解析颜色
+      const pc = parseColor(params.color, params.alpha);
+      if (params.color !== undefined && !pc) return { error: "invalid color, 用 [r,g,b]/[[r,g,b]]/'white'/'black'/'#RRGGBB'" };
+      // 解析粗体/斜体/下划线/删除线
+      const ipc = parseColor(params.index_color, 255);
+      if (params.index_color !== undefined && !ipc) return { error: "invalid index_color" };
+      const fontName = params.index_font_name || params.font_name || "";
+      const fontSize = params.index_font_size ? parseInt(params.index_font_size, 10) : (params.font_size ? parseInt(params.font_size, 10) : 0);
+      // 上标/下标
+      const superscript = params.index_superscript === true || params.superscript === true;
+      const subscript = params.index_subscript === true || params.subscript === true;
+      return runCommand({
+        text: params.text,
+        index: parseInt(params.index || 0, 10),
+        // 用 ip_ 前缀避免和 set_paragraph_format 的 spf 冲突
+        ipText: params.text,
+        ipHasBold: params.index_bold === true || params.bold === true,
+        ipBold: params.index_bold === true || params.bold === true,
+        ipHasItalic: params.index_italic === true || params.italic === true,
+        ipItalic: params.index_italic === true || params.italic === true,
+        ipHasUnderline: params.index_underline === true || params.underline === true,
+        ipUnderline: params.index_underline === true || params.underline === true,
+        ipHasStrikeout: params.index_strikeout === true,
+        ipStrikeout: params.index_strikeout === true,
+        ipHasAlign: params.index_align !== undefined || params.align !== undefined,
+        ipAlign: params.index_align || params.align || "left",
+        ipHasFontSize: fontSize > 0,
+        ipFontSize: fontSize,
+        ipHasFontName: !!fontName,
+        ipFontName: fontName,
+        ipHasColor: !!ipc,
+        ipColorR: ipc ? ipc.r : 0,
+        ipColorG: ipc ? ipc.g : 0,
+        ipColorB: ipc ? ipc.b : 0,
+        ipSuperscript: superscript,
+        ipSubscript: subscript
+      }, function () {
+        try {
+          const doc = Api.GetDocument();
+          const para = Api.CreateParagraph();
+          // 应用段落级格式（对齐）
+          if (Asc.scope.ipHasAlign) {
+            try { para.SetJc(Asc.scope.ipAlign); } catch (e) {}
+          }
+          // 写一个 run 容纳所有文字 + 字符级格式
+          const run = Api.CreateRun();
+          run.AddText(Asc.scope.text);
+          if (Asc.scope.ipHasBold) {
+            try { run.SetBold(Asc.scope.ipBold); } catch (e) {}
+          }
+          if (Asc.scope.ipHasItalic) {
+            try { run.SetItalic(Asc.scope.ipItalic); } catch (e) {}
+          }
+          if (Asc.scope.ipHasUnderline) {
+            try { run.SetUnderline(Asc.scope.ipUnderline); } catch (e) {}
+          }
+          if (Asc.scope.ipHasStrikeout) {
+            try { run.SetStrikeout(Asc.scope.ipStrikeout); } catch (e) {}
+          }
+          if (Asc.scope.ipHasFontSize) {
+            try { run.SetFontSize(Asc.scope.ipFontSize); } catch (e) {}
+          }
+          if (Asc.scope.ipHasFontName) {
+            try { run.SetFontFamily(Asc.scope.ipFontName); } catch (e) {}
+          }
+          if (Asc.scope.ipHasColor) {
+            try { run.SetColor(Asc.scope.ipColorR, Asc.scope.ipColorG, Asc.scope.ipColorB); } catch (e) {}
+          }
+          if (Asc.scope.ipSuperscript) {
+            try { run.SetSuperscript(true); } catch (e) {}
+          }
+          if (Asc.scope.ipSubscript) {
+            try { run.SetSubscript(true); } catch (e) {}
+          }
+          para.AddElement(run);
+          // InsertContent 第三参数是 oPr 对象（{KeepTextOnly:true}），不是 index。
+          // 定位插入用 AddElement(nPos, oElement)。
+          doc.AddElement(Asc.scope.index, para);
+          return { ok: true };
+        } catch (e) {
+          return { error: String(e) };
+        }
+      }, true);
     },
 
     search_text: async (params) => {
@@ -366,7 +673,7 @@
         } catch (e) {
           return { error: String(e) };
         }
-      });
+      }, true);
     },
 
     delete_paragraph: async (params) => {
@@ -383,7 +690,7 @@
         } catch (e) {
           return { error: String(e) };
         }
-      });
+      }, true);
     },
 
     update_paragraph: async (params) => {
@@ -399,25 +706,59 @@
         } catch (e) {
           return { error: String(e) };
         }
-      });
+      }, true);
     },
 
     get_paragraph_format: async (params) => {
       if (!params || params.index === undefined) return { error: "missing index" };
       return runCommand({ gpfIndex: parseInt(params.index, 10) }, function () {
         try {
+          // PPT 编辑器不支持；PDF 走 word 逻辑
+          const _et = Asc.scope.editorType;
+          if (_et !== "word" && _et !== "pdf") {
+            return { error: "get_paragraph_format 仅支持 Word/PDF 文档，PPT/Excel 请用对应工具" };
+          }
           const doc = Api.GetDocument();
           const para = doc.GetElement(Asc.scope.gpfIndex);
           if (!para) return { error: "paragraph not found" };
           const fmt = {};
-          try { fmt.bold = para.GetBoldPr(); } catch (e) {}
-          try { fmt.italic = para.GetItalicPr(); } catch (e) {}
-          try { fmt.fontSize = para.GetFontSize(); } catch (e) {}
+          // 段落级格式（对齐）
           try { fmt.align = para.GetJc(); } catch (e) {}
-          try {
-            const color = para.GetColor();
-            if (color) fmt.color = color;
-          } catch (e) {}
+          // 字符级格式（从首个 run 读，onlyoffice GetAllRuns 可能不存在）
+          let run = null;
+          try { run = para.GetElement(0); } catch (e) {}
+          if (!run) {
+            try {
+              const count = para.GetElementsCount();
+              if (count > 0) run = para.GetElement(0);
+            } catch (e) {}
+          }
+          if (run) {
+            try { fmt.bold = !!run.GetBold(); } catch (e) {}
+            try { fmt.italic = !!run.GetItalic(); } catch (e) {}
+            try { fmt.underline = !!run.GetUnderline(); } catch (e) {}
+            try { fmt.strikeout = !!run.GetStrikeout(); } catch (e) {}
+            try {
+              const fs = run.GetFontSize();
+              if (fs !== undefined && fs !== null) fmt.fontSize = fs;
+            } catch (e) {}
+            try {
+              const fn = run.GetFontName();
+              if (fn) fmt.fontName = fn;
+            } catch (e) {}
+            try {
+              const c = run.GetColor();
+              if (c) {
+                if (typeof c.GetR === "function") {
+                  fmt.color = { r: c.GetR(), g: c.GetG(), b: c.GetB() };
+                } else if (typeof c.r === "number") {
+                  fmt.color = { r: c.r, g: c.g, b: c.b };
+                } else {
+                  fmt.color = c;
+                }
+              }
+            } catch (e) {}
+          }
           return { ok: true, format: fmt };
         } catch (e) {
           return { error: String(e) };
@@ -426,7 +767,15 @@
     },
 
     set_paragraph_format: async (params) => {
+      // PPT/Excel 不支持（editorType 在 init 时常驻 Asc.scope）
+      // PDF 走 word 逻辑，允许通过
+      const et = Asc.scope.editorType;
+      if (et && et !== "word" && et !== "pdf") {
+        return { error: "set_paragraph_format 仅支持 Word/PDF 文档，PPT/Excel 请用对应工具" };
+      }
       if (!params || params.index === undefined) return { error: "missing index" };
+      const pc = parseColor(params.color, 255);
+      if (params.color !== undefined && !pc) return { error: "invalid color, 用 [r,g,b]/[[r,g,b]]/'white'/'black'" };
       const scope = {
         spfIndex: parseInt(params.index, 10),
         hasBold: params.bold !== undefined,
@@ -439,10 +788,12 @@
         spfFontSize: params.font_size ? parseInt(params.font_size, 10) : 0,
         hasAlign: params.align !== undefined,
         spfAlign: params.align || "left",
+        hasFontName: params.font_name !== undefined,
+        spfFontName: params.font_name || "",
         hasColor: params.color !== undefined,
-        spfColorR: params.color ? parseInt(params.color[0], 10) : 0,
-        spfColorG: params.color ? parseInt(params.color[1], 10) : 0,
-        spfColorB: params.color ? parseInt(params.color[2], 10) : 0
+        spfColorR: pc ? pc.r : 0,
+        spfColorG: pc ? pc.g : 0,
+        spfColorB: pc ? pc.b : 0
       };
       return runCommand(scope, function () {
         try {
@@ -457,11 +808,14 @@
           if (Asc.scope.hasColor) {
             para.SetColor(Asc.scope.spfColorR, Asc.scope.spfColorG, Asc.scope.spfColorB);
           }
+          if (Asc.scope.hasFontName) {
+            para.SetFontName(Asc.scope.spfFontName);
+          }
           return { ok: true };
         } catch (e) {
           return { error: String(e) };
         }
-      });
+      }, true);
     },
 
     // ========== 表格（word）==========
@@ -581,9 +935,11 @@
             }
           }
           const doc = Api.GetDocument();
-          // Push 追加到文档末尾（InsertContent 插光标位置，光标在表格内会插进表格）
+          // position="end" 用 Push 追加到文档末尾；
+          // position="index" 用 AddElement(nPos, oElement) 定位插入。
+          // （旧代码用 InsertContent 第三参传 index 是错的 -- 第三参是 oPr 对象）
           if (Asc.scope.tblPos === "index") {
-            doc.InsertContent([table], false, Asc.scope.tblIdx);
+            doc.AddElement(Asc.scope.tblIdx, table);
           } else {
             doc.Push(table);
           }
@@ -591,7 +947,7 @@
         } catch (e) {
           return { error: String(e) };
         }
-      });
+      }, true);
     },
 
     update_cell: async (params) => {
@@ -628,7 +984,7 @@
         } catch (e) {
           return { error: String(e) };
         }
-      });
+      }, true);
     },
 
     add_table_row: async (params) => {
@@ -672,7 +1028,7 @@
         } catch (e) {
           return { error: String(e) };
         }
-      });
+      }, true);
     },
 
     add_table_column: async (params) => {
@@ -719,7 +1075,7 @@
         } catch (e) {
           return { error: String(e) };
         }
-      });
+      }, true);
     },
 
     delete_table_row: async (params) => {
@@ -749,7 +1105,7 @@
         } catch (e) {
           return { error: String(e) };
         }
-      });
+      }, true);
     },
 
     delete_table_column: async (params) => {
@@ -783,7 +1139,7 @@
         } catch (e) {
           return { error: String(e) };
         }
-      });
+      }, true);
     },
 
     // ========== Excel（cell 编辑器）==========
@@ -888,7 +1244,7 @@
         } catch (e) {
           return { error: String(e) };
         }
-      });
+      }, true);
     },
 
     get_used_range: async () => {
@@ -993,17 +1349,21 @@
       if (!params || params.slide_index === undefined || params.shape_index === undefined || params.text === undefined) {
         return { error: "missing slide_index/shape_index/text" };
       }
-      const textColor = params.text_color || "black";
+      const tc = parseColor(params.text_color, 255);
+      if (params.text_color !== undefined && !tc) return { error: "invalid text_color, 用 [r,g,b]/[[r,g,b]]/'white'/'black'" };
       const fontSize = params.font_size ? parseInt(params.font_size, 10) : 0;
       const bold = params.bold === true;
+      const fontName = params.font_name || "";
       return runCommand({
         ssSlide: parseInt(params.slide_index, 10),
         ssShape: parseInt(params.shape_index, 10),
         ssText: params.text,
-        ssTextColor: textColor,
+        ssTR: tc ? tc.r : 0, ssTG: tc ? tc.g : 0, ssTB: tc ? tc.b : 0, ssTA: tc ? tc.a : 255,
         ssFontSize: fontSize,
-        ssBold: bold
+        ssBold: bold,
+        ssFontName: fontName
       }, function () {
+        const buildColor = (r, g, b, a) => (a < 255 ? Api.RGBA(r, g, b, a) : Api.CreateRGBColor(r, g, b));
         try {
           const pres = Api.GetPresentation();
           const slide = pres.GetSlideByIndex(Asc.scope.ssSlide);
@@ -1014,9 +1374,7 @@
           const doc = shape.GetDocContent();
           if (!doc) return { error: "shape has no text content" };
           const paras = doc.GetAllParagraphs();
-          const fontColor = Asc.scope.ssTextColor === "white"
-            ? Api.CreateRGBColor(255, 255, 255)
-            : Asc.scope.ssTextColor === "auto" ? Api.CreateRGBColor(0, 0, 0) : Api.CreateRGBColor(0, 0, 0);
+          const fontColor = buildColor(Asc.scope.ssTR, Asc.scope.ssTG, Asc.scope.ssTB, Asc.scope.ssTA);
           const lines = String(Asc.scope.ssText).split("\n");
           for (let li = 0; li < lines.length; li++) {
             let para = paras[li];
@@ -1029,6 +1387,7 @@
             run.SetColor(fontColor);
             if (Asc.scope.ssFontSize > 0) run.SetFontSize(Asc.scope.ssFontSize);
             if (Asc.scope.ssBold) run.SetBold(true);
+            if (Asc.scope.ssFontName) run.SetFontFamily(Asc.scope.ssFontName);
             run.AddText(lines[li]);
             para.AddElement(run);
           }
@@ -1036,7 +1395,7 @@
         } catch (e) {
           return { error: String(e) };
         }
-      });
+      }, true);
     },
 
     add_slide: async (params) => {
@@ -1107,34 +1466,33 @@
         } catch (e) {
           return { error: String(e) };
         }
-      });
+      }, true);
     },
 
     set_slide_background: async (params) => {
       const slideIdx = parseInt(params && params.slide_index !== undefined ? params.slide_index : -1, 10);
       const type = (params && params.type) || "solid";  // solid/gradient
-      const color = params && params.color;             // [r,g,b] for solid
-      const color2 = params && params.color2;           // [r,g,b] for gradient end
+      const fc = parseColor(params && params.color, params && params.alpha);
+      const fc2 = parseColor(params && params.color2, params && params.alpha);
+      if ((params && params.color !== undefined) && !fc) return { error: "invalid color" };
+      if ((params && params.color2 !== undefined) && !fc2) return { error: "invalid color2" };
       return runCommand({
         sbSlide: slideIdx,
         sbType: type,
-        sbR: color ? parseInt(color[0], 10) : 0,
-        sbG: color ? parseInt(color[1], 10) : 0,
-        sbB: color ? parseInt(color[2], 10) : 0,
-        sbR2: color2 ? parseInt(color2[0], 10) : 255,
-        sbG2: color2 ? parseInt(color2[1], 10) : 255,
-        sbB2: color2 ? parseInt(color2[2], 10) : 255
+        sbR: fc ? fc.r : 0, sbG: fc ? fc.g : 0, sbB: fc ? fc.b : 0, sbA: fc ? fc.a : 255,
+        sbR2: fc2 ? fc2.r : 255, sbG2: fc2 ? fc2.g : 255, sbB2: fc2 ? fc2.b : 255, sbA2: fc2 ? fc2.a : 255
       }, function () {
+        const buildColor = (r, g, b, a) => (a < 255 ? Api.RGBA(r, g, b, a) : Api.CreateRGBColor(r, g, b));
         try {
           const pres = Api.GetPresentation();
           const count = pres.GetSlidesCount();
           const makeFill = function () {
             if (Asc.scope.sbType === "gradient") {
-              const gs1 = Api.CreateGradientStop(Api.CreateRGBColor(Asc.scope.sbR, Asc.scope.sbG, Asc.scope.sbB), 0);
-              const gs2 = Api.CreateGradientStop(Api.CreateRGBColor(Asc.scope.sbR2, Asc.scope.sbG2, Asc.scope.sbB2), 100000);
+              const gs1 = Api.CreateGradientStop(buildColor(Asc.scope.sbR, Asc.scope.sbG, Asc.scope.sbB, Asc.scope.sbA), 0);
+              const gs2 = Api.CreateGradientStop(buildColor(Asc.scope.sbR2, Asc.scope.sbG2, Asc.scope.sbB2, Asc.scope.sbA2), 100000);
               return Api.CreateLinearGradientFill([gs1, gs2], 5400000);
             }
-            return Api.CreateSolidFill(Api.CreateRGBColor(Asc.scope.sbR, Asc.scope.sbG, Asc.scope.sbB));
+            return Api.CreateSolidFill(buildColor(Asc.scope.sbR, Asc.scope.sbG, Asc.scope.sbB, Asc.scope.sbA));
           };
           const applyOne = function (idx) {
             const slide = pres.GetSlideByIndex(idx);
@@ -1157,7 +1515,7 @@
         } catch (e) {
           return { error: String(e) };
         }
-      });
+      }, true);
     },
 
     set_slide_transition: async (params) => {
@@ -1198,7 +1556,7 @@
         } catch (e) {
           return { error: String(e) };
         }
-      });
+      }, true);
     },
 
     delete_slide: async (params) => {
@@ -1217,7 +1575,7 @@
         } catch (e) {
           return { error: String(e) };
         }
-      });
+      }, true);
     },
 
     reorder_slides: async (params) => {
@@ -1240,7 +1598,7 @@
         } catch (e) {
           return { error: String(e) };
         }
-      });
+      }, true);
     },
 
     // ========== 图片 ==========
@@ -1251,6 +1609,7 @@
       const slideIdx = params.slide_index !== undefined ? parseInt(params.slide_index, 10) : -1;
       const posX = params.x !== undefined ? parseInt(params.x, 10) : -1;  // EMU，-1=默认
       const posY = params.y !== undefined ? parseInt(params.y, 10) : -1;
+      const zOrder = params.z_order || "front";
       return runCommand({
         imgUrl: params.url,
         imgW: Math.round(width * 914400 / 96),
@@ -1258,7 +1617,8 @@
         imgSlide: slideIdx,
         imgX: posX,
         imgY: posY,
-        editorType: Asc.scope.editorType
+        imgZOrder: zOrder
+        // editorType 不用传 -- init 时已常驻 Asc.scope.editorType
       }, function () {
         try {
           const image = Api.CreateImage(Asc.scope.imgUrl, Asc.scope.imgW, Asc.scope.imgH);
@@ -1271,7 +1631,12 @@
               image.SetPosition(Asc.scope.imgX, Asc.scope.imgY);
             }
             slide.AddObject(image);
-            return { ok: true, slideIndex: idx, width: Asc.scope.imgW, height: Asc.scope.imgH };
+            // z_order：OnlyOffice sdkjs 无 SetZOrder API（见 add_shape 同样注释）。
+            // AddObject 默认放最顶层，z_order=back 无法实现。
+            const zOrderNote = (Asc.scope.imgZOrder === "back")
+              ? "z_order=back: OnlyOffice sdkjs 无 SetZOrder API，未生效（image 仍在最顶层）"
+              : undefined;
+            return { ok: true, slideIndex: idx, width: Asc.scope.imgW, height: Asc.scope.imgH, zOrderNote: zOrderNote };
           } else {
             const doc = Api.GetDocument();
             doc.InsertContent([image]);
@@ -1280,7 +1645,7 @@
         } catch (e) {
           return { error: String(e) };
         }
-      });
+      }, true);
     },
 
     add_shape: async (params) => {
@@ -1292,29 +1657,33 @@
       const height = params.height || 2000000;
       const x = params.x || 500000;
       const y = params.y || 500000;
-      const fillColor = params.fill_color || null;     // [r,g,b] 或 null=透明
-      const strokeColor = params.stroke_color || null;
+      const fc = parseColor(params.fill_color, params.alpha);      // null=无填充
+      const sc = parseColor(params.stroke_color, 255);
+      const tc = parseColor(params.text_color, 255);
       const strokeW = params.stroke_width || 0;
       const text = params.text || "";
-      const textColor = params.text_color || "black";
       const fontSize = params.font_size ? parseInt(params.font_size, 10) : 18;
       const bold = params.bold === true;
       const align = params.align || "left";
+      const fontName = params.font_name || "";
+      // 入参校验：给了颜色但解析失败 → 明确报错（避免 NaN 传进 OnlyOffice 引发崩溃）
+      if (params.fill_color !== undefined && !fc) return { error: "invalid fill_color, 用 [r,g,b]/[[r,g,b]]/'white'/'black'/#RRGGBB" };
+      if (params.stroke_color !== undefined && !sc) return { error: "invalid stroke_color" };
+      if (params.text_color !== undefined && !tc) return { error: "invalid text_color" };
       return runCommand({
         shType: shapeType, shSlide: slideIdx,
         shW: parseInt(width, 10), shH: parseInt(height, 10),
         shX: parseInt(x, 10), shY: parseInt(y, 10),
-        shFR: fillColor ? parseInt(fillColor[0], 10) : -1,
-        shFG: fillColor ? parseInt(fillColor[1], 10) : -1,
-        shFB: fillColor ? parseInt(fillColor[2], 10) : -1,
-        shSR: strokeColor ? parseInt(strokeColor[0], 10) : -1,
-        shSG: strokeColor ? parseInt(strokeColor[1], 10) : -1,
-        shSB: strokeColor ? parseInt(strokeColor[2], 10) : -1,
+        shFR: fc ? fc.r : -1, shFG: fc ? fc.g : -1, shFB: fc ? fc.b : -1, shFA: fc ? fc.a : 255,
+        shSR: sc ? sc.r : -1, shSG: sc ? sc.g : -1, shSB: sc ? sc.b : -1, shSA: sc ? sc.a : 255,
         shSW: parseInt(strokeW, 10),
-        shText: text, shTextColor: textColor,
+        shText: text,
+        shTR: tc ? tc.r : 0, shTG: tc ? tc.g : 0, shTB: tc ? tc.b : 0, shTA: tc ? tc.a : 255,
         shFontSize: fontSize, shBold: bold, shAlign: align,
-        editorType: Asc.scope.editorType
+        shFontName: fontName, shZOrder: params.z_order || "front"
+        // editorType 不用传 -- init 时已常驻 Asc.scope.editorType
       }, function () {
+        const buildColor = (r, g, b, a) => (a < 255 ? Api.RGBA(r, g, b, a) : Api.CreateRGBColor(r, g, b));
         try {
           if (Asc.scope.editorType !== "slide") {
             return { error: "add_shape only supported in slide editor" };
@@ -1326,21 +1695,32 @@
           // 填充：有颜色用 SolidFill，无颜色用 NoFill
           let fill;
           if (Asc.scope.shFR >= 0) {
-            fill = Api.CreateSolidFill(Api.CreateRGBColor(Asc.scope.shFR, Asc.scope.shFG, Asc.scope.shFB));
+            fill = Api.CreateSolidFill(buildColor(Asc.scope.shFR, Asc.scope.shFG, Asc.scope.shFB, Asc.scope.shFA));
           } else {
             fill = Api.CreateNoFill();
           }
           // 边框
           let stroke;
           if (Asc.scope.shSR >= 0) {
-            const strokeFill = Api.CreateSolidFill(Api.CreateRGBColor(Asc.scope.shSR, Asc.scope.shSG, Asc.scope.shSB));
-            stroke = Api.CreateStroke(Asc.scope.shSW, strokeFill);
+            stroke = Api.CreateStroke(Asc.scope.shSW, Api.CreateSolidFill(buildColor(Asc.scope.shSR, Asc.scope.shSG, Asc.scope.shSB, Asc.scope.shSA)));
           } else {
             stroke = Api.CreateStroke(0, Api.CreateNoFill());
           }
           const shape = Api.CreateShape(Asc.scope.shType, Asc.scope.shW, Asc.scope.shH, fill, stroke);
           shape.SetPosition(Asc.scope.shX, Asc.scope.shY);
+          // z_order：OnlyOffice sdkjs 的 ApiDrawing/ApiShape 没有 SetZOrder/MoveToBack/MoveToFront 方法。
+          // slide.AddObject 默认把新 shape 放在最顶层。
+          // z_order="back" 无法实现（需要 RemoveAllObjects + 按新顺序重 AddObject，代价高风险大，暂不做）。
+          // 保留参数兼容旧调用，在返回值里标注不支持。
           slide.AddObject(shape);
+          const zOrderNote = (Asc.scope.shZOrder === "back")
+            ? "z_order=back: OnlyOffice sdkjs 无 SetZOrder API，未生效（shape 仍在最顶层）"
+            : undefined;
+          // shape_mask 蒙版：onlyoffice 当前不支持真正的 mask，记录在结果里
+          let maskNote = null;
+          if (Asc.scope.shapeMask && Asc.scope.shapeMask !== "none" && Asc.scope.shapeMask !== "") {
+            maskNote = "shape_mask=" + Asc.scope.shapeMask + " (OnlyOffice 暂不支持实际蒙版效果，建议改用 roundRect/ellipse shape_type 实现近似效果)";
+          }
           // 文字
           if (Asc.scope.shText) {
             const docContent = shape.GetDocContent();
@@ -1348,20 +1728,18 @@
             para.RemoveAllElements();
             para.SetJc(Asc.scope.shAlign);
             const run = Api.CreateRun();
-            const fontColor = Asc.scope.shTextColor === "white"
-              ? Api.CreateRGBColor(255, 255, 255)
-              : Api.CreateRGBColor(0, 0, 0);
-            run.SetColor(fontColor);
+            run.SetColor(buildColor(Asc.scope.shTR, Asc.scope.shTG, Asc.scope.shTB, Asc.scope.shTA));
             run.SetFontSize(Asc.scope.shFontSize);
             if (Asc.scope.shBold) run.SetBold(true);
+            if (Asc.scope.shFontName) run.SetFontFamily(Asc.scope.shFontName);
             run.AddText(Asc.scope.shText);
             para.AddElement(run);
           }
-          return { ok: true, slideIndex: idx, shapeType: Asc.scope.shType };
+          return { ok: true, slideIndex: idx, shapeType: Asc.scope.shType, zOrderNote: zOrderNote, maskNote: maskNote || undefined };
         } catch (e) {
           return { error: String(e) };
         }
-      });
+      }, true);
     }
   };
 
@@ -1397,8 +1775,12 @@
       ws.onopen = () => {
         setStatus(true);
         log("connected to " + BRIDGE_URL);
-        // 发 hello：告诉 bridge 本插件的 editorType
-        ws.send(JSON.stringify({type: "hello", editorType: Asc.scope.editorType}));
+        // 文件名：Asc.plugin.info.documentTitle 是 OnlyOffice 传给插件的文档标题（文件名）
+        // 注意：Asc.plugin.info 文档只记录了 editorType/guid 等，documentTitle 是未文档化但实际存在的字段
+        let docName = "";
+        try { docName = Asc.plugin.info.documentTitle || ""; } catch (e) {}
+        // 发 hello：告诉 bridge 本插件的 editorType + 文件名
+        ws.send(JSON.stringify({type: "hello", editorType: Asc.scope.editorType, docName: docName}));
       };
       ws.onclose = (e) => {
         setStatus(false);
