@@ -1,0 +1,10 @@
+{
+  "_comment": "onlyoc 规则配置 - 统一一套参数，所有 OnlyOffice 文档类型共用。改这个文件 bridge 会热加载（下个 watcher 周期生效）。",
+  "safe_window_seconds": 180,
+  "active_region_radius": 2,
+  "completion_idle_seconds": 30,
+  "keywords": ["@小雪", "冬蕴雪", "小雪帮我", "小雪看看", "@ai", "小雪"],
+  "completion_punctuation": ["。", "！", "？", "…", "\n\n"],
+  "max_events": 50,
+  "event_coalesce_seconds": 5
+}

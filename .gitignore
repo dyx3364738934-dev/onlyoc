@@ -1,0 +1,16 @@
+# 运行时生成
+snapshot.json
+bridge.log
+bridge.err
+*.log
+*.err
+
+# Python 缓存
+__pycache__/
+*.pyc
+*.pyo
+
+# 系统
+.DS_Store
+Thumbs.db
+desktop.ini

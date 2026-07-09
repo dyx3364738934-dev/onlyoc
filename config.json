@@ -1,0 +1,29 @@
+{
+  "name": "onlyoc",
+  "guid": "asc.{a1e7f3c2-9b4d-4e8a-b6f5-1d2c3b4a5e6f}",
+  "version": "0.1.0",
+  "variations": [
+    {
+      "description": "Bridge for external AI agent to control this document in real-time",
+      "url": "index.html",
+      "icons": [
+        "resources/img/icon.png",
+        "resources/img/icon@2x.png"
+      ],
+      "isViewer": false,
+      "EditorsSupport": [
+        "word",
+        "cell",
+        "slide"
+      ],
+      "isVisual": true,
+      "isModal": false,
+      "isInsideMode": true,
+      "initDataType": "none",
+      "initData": "",
+      "isUpdateOleOnResize": false,
+      "buttons": [],
+      "initOnSelectionChanged": false
+    }
+  ]
+}
